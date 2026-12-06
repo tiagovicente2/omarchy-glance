@@ -82,28 +82,45 @@ or change any `.ics` file.
 
 ## Notifications
 
-Glance reads the history that Omarchy's built-in notification service already
-writes. It does not replace that service. Notification fields come from any
-local app, so Glance treats them as untrusted; the checks live in
+Glance integrates with Omarchy's built-in `omarchy.notifications` service
+(`Service.qml`) when available and falls back cleanly to the notification state
+files on disk when `notificationService` is `null` or a narrow proxy (such as
+standalone runs, tests, or scoped plugin facades). It does not replace the
+notification daemon or mutate its internal history arrays. Notification fields
+come from any local app, so Glance treats them as untrusted; the checks live in
 `NotificationSafety.js`, which follows the rules of Omarchy's own
 `notifications/Security.js`.
 
-- **History**: `live.json`, `history.json` and `history/*.json` under
-  `~/.local/state/omarchy/notifications/`, merged and limited to the 30 newest.
-  Files over 5 MB and symlinks are skipped
-- **Unread dot**: `bin/glance-unread` compares notification times with the
-  last time the panel was opened (`~/.local/state/omarchy-glance/seen`). It
-  watches the folder with `inotifywait`, and polls every ten seconds only
-  while the watcher is down. Restarting the shell does not mark anything read
-- **Dismiss**: Omarchy gives plugins no way to edit its history, so Glance
-  records dismissals in `~/.local/state/omarchy-glance/tombstone.json` (a
-  cleared-before time and dismissed keys) and hides those rows. **Dismiss all**
-  also closes cards on screen through `omarchy-shell notifications dismissAll`.
-  The rows stay in Omarchy's `history.json`, and in its history shortcut,
-  until Omarchy's 24-hour retention removes them
-- **Actions**: clicking a notification runs its stored action (the same argv
-  limits as Omarchy), opens its media file with `xdg-open`, or focuses the app
-  that sent it. App names are matched as plain text, never as a pattern
+- **History**: when `notificationService` exposes `liveEntries` and
+  `historyEntries` / `currentHistory()`, Glance binds reactively to those
+  in-memory lists without polling disk. Otherwise it falls back to reading
+  `live.json`, `history.json`, and `history/*.json` under
+  `~/.local/state/omarchy/notifications/`, merged and limited to the 30 newest
+  (files over 5 MB and symlinks are skipped)
+- **Unread dot**: when the live notification service is available, the bar
+  counts unread entries reactively in memory against
+  `~/.local/state/omarchy-glance/seen` and `tombstone.json` without spawning
+  `glance-unread watch`. Otherwise `bin/glance-unread` watches the folder with
+  `inotifywait`, falling back to a ten-second poll only while the watcher is
+  down. Restarting the shell does not mark anything read
+- **Do Not Disturb**: the notifications header includes a Do Not Disturb toggle
+  wired directly to `notificationService.doNotDisturb` / `setDoNotDisturb()`,
+  falling back to `quiet.json` and `omarchy-shell notifications setDnd` when no
+  native DND handle is available
+- **Dismiss**: dismissing a live entry calls `notificationService.closeToast()`
+  and **Dismiss all** calls `notificationService.clearAll()` (falling back to
+  `omarchy-shell notifications dismissAll`). Glance also records dismissals in
+  `~/.local/state/omarchy-glance/tombstone.json` (a cleared-before time and
+  dismissed keys) so hidden history rows stay dismissed until Omarchy's 24-hour
+  retention removes them
+- **Actions**: live notification cards expose sender D-Bus actions via
+  `actionsOf()` / `invokeAction()` and `--action` buttons via
+  `runExecAction()` (or validated `Util.execArgv`). Clicking a notification
+  runs its stored `execArgv`, invokes the live sender's default action (arming
+  Hyprland urgent window raising), opens a verified media file with `xdg-open`,
+  raises the sender's window via `windowForPid()` / `windowForSource()` /
+  `focusWindow()`, or focuses/launches the app safely. App names are matched as
+  plain text, never as a pattern
 - **Images**: previews and icons load only local regular files outside
   `/proc`, `/sys`, `/dev` and `/run` (except your own `/run/user/<uid>`), so a
   crafted path cannot stall the shell's image loader. App names are never

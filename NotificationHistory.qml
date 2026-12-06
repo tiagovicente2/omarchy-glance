@@ -21,7 +21,26 @@ Item {
   readonly property color dimForeground: Qt.darker(foreground, 1.4)
   readonly property color borderColor: Style.normalBorderFor(foreground, Color.accent)
   readonly property color hoverColor: Style.hoverFillFor(foreground, Color.accent)
-  readonly property int cardRadius: notificationService ? notificationService.cornerRadius : Style.cornerRadius
+  readonly property int cardRadius: notificationService && notificationService.cornerRadius !== undefined
+    ? Number(notificationService.cornerRadius)
+    : Style.cornerRadius
+
+  // Capability checks: when running with Omarchy 4.6's live Service.qml,
+  // entries, actions, DND, and dismissal bind directly in-process; when
+  // notificationService is null or a narrow DND proxy (standalone/tests or
+  // scoped plugin facade), fall back cleanly to disk/IPC.
+  readonly property bool hasNativeEntries: Safety.hasNativeEntryStore(notificationService)
+  readonly property bool hasNativeDnd: Safety.hasNativeDndControl(notificationService)
+  readonly property bool hasNativeActions: !!notificationService
+    && typeof notificationService.actionsOf === "function"
+    && typeof notificationService.invokeAction === "function"
+
+  property bool fallbackDnd: false
+  readonly property bool doNotDisturb: hasNativeDnd
+    ? notificationService.doNotDisturb === true
+    : fallbackDnd
+  property int serviceRefsRevision: 0
+  property bool syncingFromService: false
 
   readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || ((Quickshell.env("HOME") || "") + "/.local/state")
   readonly property string glanceStateDir: stateHome + "/omarchy-glance"
@@ -37,10 +56,16 @@ Item {
   property var videoThumbs: ({})
   property var pendingThumbFiles: []
   property string thumbInput: ""
-  // Verified regular local files checked by historyLoader or glance-thumb.
+  // Verified regular local files checked by historyLoader, fileVerifier, or glance-thumb.
   property var verifiedFiles: ({})
-  // The last loader payload. A reload that returns the same text keeps the
-  // list as it is, so delegates and their decoded previews are not rebuilt.
+  // Candidate paths already checked by fileVerifier so missing/non-regular paths are not re-probed.
+  property var checkedFiles: ({})
+  property var pendingVerifyPaths: []
+  property string verifyInput: ""
+  // Raw media references per key for in-place updates once fileVerifier confirms a file.
+  property var rawEntriesByKey: ({})
+  // The last loader payload or native signature. A reload that returns the same
+  // data keeps the list as it is, so delegates and decoded previews are not rebuilt.
   property string lastHistoryPayload: ""
   // In-memory tombstone mirror so immediate reloads do not resurrect dismissed
   // entries before glance-unread finishes writing tombstone.json.
@@ -77,6 +102,52 @@ Item {
     return false
   }
 
+  function currentTombstone() {
+    return {
+      clearedBefore: root.localClearedBefore,
+      dismissedKeys: Object.keys(root.localDismissedKeys)
+    }
+  }
+
+  function applyTombstoneText(raw) {
+    var tb = Safety.normalizeTombstone(raw)
+    var changed = false
+    if (tb.clearedBefore > root.localClearedBefore) {
+      root.localClearedBefore = tb.clearedBefore
+      changed = true
+    }
+    var nextKeys = Object.assign({}, root.localDismissedKeys)
+    for (var i = 0; i < tb.dismissedKeys.length; i++) {
+      var k = tb.dismissedKeys[i]
+      if (nextKeys[k] !== true) {
+        nextKeys[k] = true
+        changed = true
+      }
+    }
+    if (changed) {
+      root.localDismissedKeys = nextKeys
+      if (root.hasNativeEntries) {
+        root.lastHistoryPayload = ""
+        root.syncFromService()
+      }
+    }
+  }
+
+  function applyQuietText(raw) {
+    var parsed = Safety.parseQuietState(raw)
+    root.fallbackDnd = parsed ? parsed.dnd === true : false
+  }
+
+  function toggleDoNotDisturb() {
+    var next = !root.doNotDisturb
+    if (root.hasNativeDnd) {
+      root.notificationService.setDoNotDisturb(next)
+      return
+    }
+    root.fallbackDnd = next
+    Quickshell.execDetached(["omarchy-shell", "-q", "notifications", "setDnd", next ? "on" : "off"])
+  }
+
   function isAllowedThumbPath(path) {
     var safe = Safety.localImagePath(path)
     if (!safe || !Safety.isImageFile(safe)) return false
@@ -97,7 +168,108 @@ Item {
     reload()
   }
 
+  function syncFromService() {
+    if (!Safety.hasNativeEntryStore(root.notificationService) || root.syncingFromService) return
+    root.syncingFromService = true
+    loadGeneration += 1
+    reloadPending = false
+    try {
+      var svc = root.notificationService
+      var live = Array.isArray(svc.liveEntries) ? svc.liveEntries : []
+      var hist = typeof svc.currentHistory === "function"
+        ? svc.currentHistory()
+        : (Array.isArray(svc.historyEntries) ? svc.historyEntries : [])
+      var entries = Safety.collectNotificationEntries(live, hist, root.currentTombstone(), Safety.MAX_HISTORY_ENTRIES)
+      var signature = Safety.entriesSignature(entries, root.dayOf)
+      if (signature === root.lastHistoryPayload
+          && (entries.length === 0 ? historyModel.count === 0 : historyModel.count > 0)) {
+        return
+      }
+      root.lastHistoryPayload = signature
+
+      var verifiedMap = Object.assign({}, root.verifiedFiles)
+      var rawByKey = ({})
+      var videoFiles = []
+      historyModel.clear()
+
+      for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i]
+        rawByKey[entry.key] = {
+          image: entry.image,
+          preview: entry.preview,
+          file: entry.file,
+          execArgv: entry.execArgv,
+          exec: entry.exec
+        }
+
+        var fileSrc = Safety.extractMediaFilePath(entry.file || entry.execArgv || entry.exec)
+        if (fileSrc && verifiedMap[fileSrc] !== true) fileSrc = ""
+
+        var previewSrc = Safety.verifiedLocalImageUrl(entry.preview, verifiedMap)
+        if (!previewSrc && fileSrc) {
+          if (!Safety.isVideoFile(fileSrc)) {
+            previewSrc = Safety.verifiedLocalImageUrl(fileSrc, verifiedMap)
+          } else if (root.videoThumbs[fileSrc]) {
+            var thumbPath = Safety.localImagePath(root.videoThumbs[fileSrc])
+            if (thumbPath && root.isAllowedThumbPath(thumbPath)) {
+              verifiedMap[thumbPath] = true
+              previewSrc = Safety.localImageUrl(thumbPath)
+            }
+          } else if (videoFiles.indexOf(fileSrc) === -1) {
+            videoFiles.push(fileSrc)
+          }
+        }
+
+        var safeImageUrl = Safety.verifiedLocalImageUrl(entry.image, verifiedMap)
+
+        historyModel.append({
+          key: entry.key,
+          id: entry.id,
+          originalId: entry.originalId,
+          isLive: entry.isLive === true,
+          senderPid: entry.senderPid,
+          source: entry.source,
+          app: entry.app,
+          appIcon: entry.appIcon,
+          summary: entry.summary,
+          body: entry.body,
+          image: safeImageUrl,
+          preview: previewSrc,
+          file: fileSrc,
+          glyph: entry.glyph,
+          exec: "",
+          execArgv: entry.execArgv,
+          execActions: entry.execActions,
+          urgency: entry.urgency,
+          timestamp: entry.timestamp,
+          day: dayOf(entry.timestamp)
+        })
+      }
+
+      root.verifiedFiles = verifiedMap
+      root.rawEntriesByKey = rawByKey
+      root.clampCursor()
+      root.requestThumbs(videoFiles)
+
+      var candidates = Safety.extractMediaCandidates(entries)
+      var unverified = []
+      for (var c = 0; c < candidates.length; c++) {
+        var cand = candidates[c]
+        if (verifiedMap[cand] !== true && root.checkedFiles[cand] !== true) {
+          unverified.push(cand)
+        }
+      }
+      if (unverified.length > 0) root.requestFileVerification(unverified)
+    } finally {
+      root.syncingFromService = false
+    }
+  }
+
   function reload() {
+    if (Safety.hasNativeEntryStore(root.notificationService)) {
+      root.syncFromService()
+      return
+    }
     if (historyLoader.running) {
       reloadPending = true
       return
@@ -277,6 +449,7 @@ Item {
   }
 
   function replaceHistory(raw) {
+    if (Safety.hasNativeEntryStore(root.notificationService)) return
     if (discardPendingResults || activeLoadGeneration !== loadGeneration) return
     var payloadText = String(raw || "").trim()
     if (payloadText !== "" && payloadText === root.lastHistoryPayload && historyModel.count > 0) return
@@ -346,11 +519,18 @@ Item {
         var argvStr = parsedArgv
           ? JSON.stringify(parsedArgv)
           : (typeof entry.execArgv === "string" ? Safety.bounded(entry.execArgv, Safety.MAX_BODY) : "")
+        var parsedExecActions = Safety.parseExecActions(entry.execActions)
+        var execActionsStr = parsedExecActions ? JSON.stringify(parsedExecActions) : ""
+        var pid = Number(entry.senderPid || 0)
+        if (!isFinite(pid) || pid < 0) pid = 0
 
         historyModel.append({
           key: key,
           id: origId,
           originalId: origId,
+          isLive: false,
+          senderPid: Math.floor(pid),
+          source: Safety.bounded(String(entry.source || ""), Safety.MAX_SOURCE),
           app: Safety.bounded(String(entry.app || ""), Safety.MAX_APP_NAME),
           appIcon: Safety.bounded(String(entry.appIcon || ""), Safety.MAX_APP_NAME),
           summary: Safety.bounded(String(entry.summary || ""), Safety.MAX_SUMMARY),
@@ -361,6 +541,7 @@ Item {
           glyph: Safety.safeGlyph(entry.glyph),
           exec: "",
           execArgv: argvStr,
+          execActions: execActionsStr,
           urgency: Number(entry.urgency || 1),
           timestamp: stamp,
           day: dayOf(stamp)
@@ -385,12 +566,15 @@ Item {
     readMark = Math.max(readMark, clearedAt)
     localState.lastSeen = clearedAt
 
-    // Omarchy gives plugins no way to edit its notification history (bar
-    // plugins get a do-not-disturb proxy only), so Glance cannot delete rows
-    // from history.json. The tombstone written below hides them here and in
-    // the unread count; Omarchy drops them itself after its 24 h retention.
-    // Cards still on screen are closed through the public IPC target.
-    Quickshell.execDetached(["omarchy-shell", "-q", "notifications", "dismissAll"])
+    // Dismiss live cards natively via Service.clearAll when available;
+    // otherwise close cards on screen through the public notifications IPC.
+    // The tombstone written below hides closed history rows here and in the
+    // unread count without mutating Service.qml's internal history arrays.
+    if (notificationService && typeof notificationService.clearAll === "function") {
+      notificationService.clearAll("dismissed", true)
+    } else {
+      Quickshell.execDetached(["omarchy-shell", "-q", "notifications", "dismissAll"])
+    }
 
     Quickshell.execDetached(["bash", "-c",
       "unreadbin=\"$1\"; stamp=\"$2\"\n" +
@@ -427,28 +611,122 @@ Item {
     return !!entry
   }
 
-  function dismissHistoryEntry(index) {
-    if (index < 0 || index >= historyModel.count) return
-    var entry = historyModel.get(index)
-    if (!entry) return
-
-    var key = String(entry.key || "")
-    if (!Safety.isValidKey(key)) {
-      historyModel.remove(index)
-      root.clampCursor()
-      return
+  function indexOfKey(key) {
+    if (!key) return -1
+    for (var i = 0; i < historyModel.count; i++) {
+      if (String(historyModel.get(i).key || "") === key) return i
     }
+    return -1
+  }
+
+  function dismissHistoryKey(key, wasLive, reason, skipServiceClose) {
+    if (!Safety.isValidKey(key)) return
 
     localDismissedKeys[key] = true
+    root.lastHistoryPayload = ""
+
+    // Remove locally by key BEFORE calling into notificationService so a
+    // synchronous onLiveEntriesChanged rebuild cannot shift indices and cause
+    // a later remove(index) to delete the wrong card.
+    var at = indexOfKey(key)
+    if (at >= 0) historyModel.remove(at)
+    root.clampCursor()
+
+    if (!skipServiceClose && wasLive && notificationService && typeof notificationService.closeToast === "function") {
+      notificationService.closeToast(key, reason || "dismissed", true)
+    }
 
     Quickshell.execDetached(["bash", "-c",
       "unreadbin=\"$1\"; key=\"$2\"\n" +
       "[[ -x $unreadbin ]] && \"$unreadbin\" dismiss-key \"$key\" >/dev/null 2>&1 || true",
       "--", unreadBinPath, key])
+  }
 
-    root.lastHistoryPayload = ""
-    historyModel.remove(index)
-    root.clampCursor()
+  function dismissHistoryEntry(index, reason, skipServiceClose) {
+    if (index < 0 || index >= historyModel.count) return
+    var entry = historyModel.get(index)
+    if (!entry) return
+
+    var key = String(entry.key || "")
+    var wasLive = entry.isLive === true
+    if (!Safety.isValidKey(key)) {
+      root.lastHistoryPayload = ""
+      historyModel.remove(index)
+      root.clampCursor()
+      return
+    }
+
+    dismissHistoryKey(key, wasLive, reason, skipServiceClose)
+  }
+
+  function senderActionsFor(key, revision) {
+    if (!root.hasNativeActions || !key) return []
+    try {
+      return Safety.sanitizeSenderActions(root.notificationService.actionsOf(key, revision))
+    } catch (e) {
+      return []
+    }
+  }
+
+  function cardActionsFor(execActions, key, isLive, revision) {
+    var sender = isLive ? root.senderActionsFor(key, revision) : []
+    return Safety.buildCardActions(execActions, sender)
+  }
+
+  function invokeNotificationAction(index, actionId) {
+    if (index < 0 || index >= historyModel.count) return
+    var entry = historyModel.get(index)
+    if (!entry) return
+    var id = String(actionId || "")
+    if (!id || id.length > Safety.MAX_ACTION_ID || Safety.containsControlChars(id)) return
+
+    var key = String(entry.key || "")
+    var wasLive = entry.isLive === true
+    var hasNativeInvoke = wasLive && notificationService && typeof notificationService.invokeAction === "function"
+
+    dismissHistoryKey(key, wasLive, "activated", hasNativeInvoke)
+    if (hasNativeInvoke) {
+      notificationService.invokeAction(key, id)
+    }
+    notificationActivated()
+  }
+
+  function runNotificationExecAction(index, actionIndex) {
+    if (index < 0 || index >= historyModel.count) return
+    var entry = historyModel.get(index)
+    if (!entry) return
+    var actions = Safety.parseExecActions(entry.execActions)
+    var idx = Math.floor(Number(actionIndex))
+    if (!actions || !isFinite(idx) || idx < 0 || idx >= actions.length) return
+
+    var key = String(entry.key || "")
+    var wasLive = entry.isLive === true
+    var hasNativeRunExec = wasLive && notificationService && typeof notificationService.runExecAction === "function"
+
+    if (hasNativeRunExec) {
+      dismissHistoryKey(key, wasLive, "activated", true)
+      notificationService.runExecAction(key, idx)
+    } else {
+      var argv = Safety.parseExecArgv(actions[idx].argv)
+      if (!argv) return
+      dismissHistoryKey(key, wasLive, "activated", false)
+      Util.execArgv(argv)
+    }
+    notificationActivated()
+  }
+
+  function focusNativeWindow(entry) {
+    if (!entry || !notificationService || typeof notificationService.focusWindow !== "function") return false
+    var win = null
+    if (entry.senderPid > 0 && typeof notificationService.windowForPid === "function") {
+      win = notificationService.windowForPid(entry.senderPid)
+    }
+    if (!win && entry.source && typeof notificationService.windowForSource === "function") {
+      win = notificationService.windowForSource(entry.source)
+    }
+    if (!win) return false
+    notificationService.focusWindow(win)
+    return true
   }
 
   function parseExecArgv(value) {
@@ -457,41 +735,70 @@ Item {
 
   function openNotification(index) {
     if (index < 0 || index >= historyModel.count) return
-    var entry = historyModel.get(index)
-    if (!entry) return
+    var row = historyModel.get(index)
+    if (!row) return
+
+    // Snapshot row fields upfront so no branch reuses a potentially shifted index.
+    var entry = {
+      key: String(row.key || ""),
+      isLive: row.isLive === true,
+      execArgv: row.execArgv,
+      exec: row.exec,
+      file: row.file,
+      senderPid: Number(row.senderPid || 0),
+      source: String(row.source || ""),
+      app: String(row.app || "")
+    }
 
     // 1. If an execArgv command is available, execute it safely first
     var argv = Safety.parseExecArgv(entry.execArgv)
     if (argv) {
       Util.execArgv(argv)
-      dismissHistoryEntry(index)
+      dismissHistoryKey(entry.key, entry.isLive, "activated")
       notificationActivated()
       return
     }
 
-    // 2. Fallback: if a validated local media file is resolved, open via xdg-open --
+    // 2. For live notifications, invoke the sender's default action (which
+    //    also arms Service.qml's Hyprland urgent window-raising handshake)
+    if (entry.isLive && notificationService && typeof notificationService.invokeSenderAction === "function") {
+      if (notificationService.invokeSenderAction(entry.key, "default")) {
+        dismissHistoryKey(entry.key, entry.isLive, "activated")
+        notificationActivated()
+        return
+      }
+    }
+
+    // 3. Fallback: if a validated local media file is resolved, open via xdg-open --
     var filePath = Safety.localImagePath(entry.file)
     if (!filePath) {
       filePath = Safety.extractMediaFilePath(entry.execArgv || entry.exec)
     }
     if (filePath !== "" && root.verifiedFiles[filePath] === true) {
       Quickshell.execDetached(["xdg-open", "--", filePath])
-      dismissHistoryEntry(index)
+      dismissHistoryKey(entry.key, entry.isLive, "activated")
       notificationActivated()
       return
     }
 
-    // 3. Otherwise focus or launch the application safely
+    // 4. Raise an existing window natively via Service.qml (PID or source),
+    //    otherwise focus or launch the application safely
+    if (focusNativeWindow(entry)) {
+      dismissHistoryKey(entry.key, entry.isLive, "activated")
+      notificationActivated()
+      return
+    }
+
     if (Safety.isFocusableApp(entry.app)) {
       launchApp(entry.app)
-      dismissHistoryEntry(index)
+      dismissHistoryKey(entry.key, entry.isLive, "activated")
       notificationActivated()
       return
     }
 
-    // 4. System / informational notifications (notify-send, omarchy-action without file, etc.):
+    // 5. System / informational notifications (notify-send, omarchy-action without file, etc.):
     // Clicking acknowledges and dismisses the notification, closing Glance
-    dismissHistoryEntry(index)
+    dismissHistoryKey(entry.key, entry.isLive, "activated")
     notificationActivated()
   }
 
@@ -751,7 +1058,182 @@ Item {
   // when the Omarchy language changes.
   Connections {
     target: I18n
-    function onFormatLocaleChanged() { root.reload() }
+    function onFormatLocaleChanged() {
+      root.lastHistoryPayload = ""
+      root.reload()
+    }
+  }
+
+  Connections {
+    target: root.notificationService
+    ignoreUnknownSignals: true
+    function onLiveEntriesChanged() {
+      if (root.hasNativeEntries) root.syncFromService()
+    }
+    function onHistoryEntriesChanged() {
+      if (root.hasNativeEntries) root.syncFromService()
+    }
+    function onRefsRevisionChanged() {
+      root.serviceRefsRevision += 1
+    }
+  }
+
+  onNotificationServiceChanged: {
+    root.serviceRefsRevision += 1
+    root.lastHistoryPayload = ""
+    root.reload()
+  }
+
+  onHasNativeEntriesChanged: {
+    root.lastHistoryPayload = ""
+    root.reload()
+  }
+
+  FileView {
+    id: tombstoneFile
+    path: root.hasNativeEntries ? (root.glanceStateDir + "/tombstone.json") : ""
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.applyTombstoneText(text())
+    onLoadFailed: {}
+    onFileChanged: reload()
+  }
+
+  FileView {
+    id: quietFile
+    path: !root.hasNativeDnd ? (root.popupDir + "/quiet.json") : ""
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.applyQuietText(text())
+    onLoadFailed: root.fallbackDnd = false
+    onFileChanged: reload()
+  }
+
+  function requestFileVerification(paths) {
+    if (!paths || paths.length === 0) return
+    if (fileVerifier.running) {
+      root.pendingVerifyPaths = paths
+      return
+    }
+    var nextChecked = Object.assign({}, root.checkedFiles)
+    var toSend = []
+    for (var i = 0; i < paths.length; i++) {
+      var safe = Safety.localImagePath(paths[i])
+      if (!safe || root.verifiedFiles[safe] === true || nextChecked[safe] === true) continue
+      nextChecked[safe] = true
+      toSend.push(safe)
+    }
+    root.checkedFiles = nextChecked
+    if (toSend.length === 0) return
+    // Paths travel over stdin, never argv, so notification data stays out of /proc.
+    root.verifyInput = toSend.join("\n") + "\n"
+    fileVerifier.command = ["bash", "-c", root.fileVerifierScript]
+    fileVerifier.running = true
+  }
+
+  function applyVerifiedFiles(raw) {
+    var lines = String(raw || "").split("\n")
+    var nextVerified = Object.assign({}, root.verifiedFiles)
+    var changed = false
+    for (var i = 0; i < lines.length; i++) {
+      // Preserve exact filename bytes (never trim trailing spaces) so a
+      // verified "/tmp/a.png " can never trust an unchecked "/tmp/a.png".
+      var p = Safety.localImagePath(lines[i])
+      if (p && nextVerified[p] !== true) {
+        nextVerified[p] = true
+        changed = true
+      }
+    }
+    if (!changed) return
+    root.verifiedFiles = nextVerified
+
+    var videoFiles = []
+    for (var j = 0; j < historyModel.count; j++) {
+      var row = historyModel.get(j)
+      var rawEntry = root.rawEntriesByKey[row.key]
+      if (!rawEntry) continue
+
+      var fileSrc = Safety.extractMediaFilePath(rawEntry.file || rawEntry.execArgv || rawEntry.exec)
+      if (fileSrc && nextVerified[fileSrc] !== true) fileSrc = ""
+      if (fileSrc && row.file !== fileSrc) {
+        historyModel.setProperty(j, "file", fileSrc)
+      }
+
+      var previewSrc = Safety.verifiedLocalImageUrl(rawEntry.preview, nextVerified)
+      if (!previewSrc && fileSrc) {
+        if (!Safety.isVideoFile(fileSrc)) {
+          previewSrc = Safety.verifiedLocalImageUrl(fileSrc, nextVerified)
+        } else if (root.videoThumbs[fileSrc]) {
+          var thumbPath = Safety.localImagePath(root.videoThumbs[fileSrc])
+          if (thumbPath && root.isAllowedThumbPath(thumbPath)) {
+            nextVerified[thumbPath] = true
+            previewSrc = Safety.localImageUrl(thumbPath)
+          }
+        } else if (videoFiles.indexOf(fileSrc) === -1) {
+          videoFiles.push(fileSrc)
+        }
+      }
+      if (previewSrc && row.preview !== previewSrc) {
+        historyModel.setProperty(j, "preview", previewSrc)
+      }
+
+      var safeImageUrl = Safety.verifiedLocalImageUrl(rawEntry.image, nextVerified)
+      if (safeImageUrl && row.image !== safeImageUrl) {
+        historyModel.setProperty(j, "image", safeImageUrl)
+      }
+    }
+    root.verifiedFiles = nextVerified
+    if (videoFiles.length > 0) root.requestThumbs(videoFiles)
+  }
+
+  readonly property string fileVerifierScript:
+    "have_rp=0; enable -f /usr/lib/bash/realpath realpath 2>/dev/null && have_rp=1\n" +
+    "check_regular() {\n" +
+    "  local p=\"$1\"\n" +
+    "  [[ -n \"$p\" && ${#p} -le 1024 && \"$p\" == /* && \"$p\" != *[[:cntrl:]]* ]] || return 1\n" +
+    "  [[ \"$p\" != *//* && \"$p\" != */ ]] || return 1\n" +
+    "  local segs seg\n" +
+    "  IFS=/ read -ra segs <<< \"${p:1}\"\n" +
+    "  for seg in \"${segs[@]}\"; do\n" +
+    "    [[ -n \"$seg\" && \"$seg\" != \".\" && \"$seg\" != \"..\" ]] || return 1\n" +
+    "  done\n" +
+    "  [[ ! \"$p\" =~ ^/(proc|sys|dev)(/|$) ]] || return 1\n" +
+    "  if [[ \"$p\" =~ ^/(var/)?run(/|$) ]] && [[ ! \"$p\" =~ ^/run/user/[0-9]+/. ]]; then return 1; fi\n" +
+    "  [[ -f \"$p\" && -r \"$p\" ]] || return 1\n" +
+    "  local rp\n" +
+    "  if (( have_rp )); then\n" +
+    "    local -a rpa=()\n" +
+    "    realpath -c -q -a rpa -- \"$p\" 2>/dev/null || return 1\n" +
+    "    rp=${rpa[0]:-}\n" +
+    "  else\n" +
+    "    rp=$(command realpath -e -- \"$p\" 2>/dev/null) || return 1\n" +
+    "  fi\n" +
+    "  [[ -n $rp && -f \"$rp\" && -r \"$rp\" ]] || return 1\n" +
+    "  [[ ! \"$rp\" =~ ^/(proc|sys|dev)(/|$) ]] || return 1\n" +
+    "  if [[ \"$rp\" =~ ^/(var/)?run(/|$) ]] && [[ ! \"$rp\" =~ ^/run/user/[0-9]+/. ]]; then return 1; fi\n" +
+    "  printf '%s\\n' \"$p\"\n" +
+    "}\n" +
+    "while IFS= read -r line; do\n" +
+    "  [[ \"$line\" == \"--end--\" ]] && break\n" +
+    "  [[ -n \"$line\" ]] || continue\n" +
+    "  check_regular \"$line\" || true\n" +
+    "done"
+
+  Process {
+    id: fileVerifier
+    running: false
+    stdinEnabled: true
+    onStarted: fileVerifier.write(root.verifyInput + "--end--\n")
+    onExited: {
+      if (root.pendingVerifyPaths.length === 0) return
+      var paths = root.pendingVerifyPaths
+      root.pendingVerifyPaths = []
+      Qt.callLater(function() { root.requestFileVerification(paths) })
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyVerifiedFiles(text)
+    }
   }
 
   Timer {
@@ -856,6 +1338,46 @@ Item {
       }
 
       BorderSurface {
+        id: dndButton
+        Layout.preferredWidth: Math.max(Style.space(26), dndIcon.implicitWidth + Style.space(12))
+        Layout.preferredHeight: Math.max(Style.space(26), dismissLabel.implicitHeight + Style.space(8))
+        radius: Math.min(Style.space(6), root.cardRadius)
+        color: root.doNotDisturb
+          ? Style.selectedFillFor(root.foreground, Color.accent)
+          : (dndMouse.containsMouse ? root.hoverColor : "transparent")
+        borderSpec: Border.flat(root.doNotDisturb
+          ? Style.selectedBorderFor(root.foreground, Color.accent)
+          : root.borderColor, Style.normalBorderWidth)
+
+        Text {
+          id: dndIcon
+          textFormat: Text.PlainText
+          anchors.centerIn: parent
+          text: root.doNotDisturb ? "󰂛" : "󰂚"
+          color: root.doNotDisturb
+            ? Style.selectedStateColor(root.foreground, Color.accent)
+            : root.foreground
+          opacity: root.doNotDisturb || dndMouse.containsMouse ? 1.0 : 0.75
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+
+        MouseArea {
+          id: dndMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.toggleDoNotDisturb()
+        }
+
+        PanelToolTip {
+          visible: dndMouse.containsMouse
+          text: root.doNotDisturb ? strings.t("notifications.dndDisable") : strings.t("notifications.dndEnable")
+          fontFamily: root.fontFamily
+        }
+      }
+
+      BorderSurface {
         visible: historyModel.count > 0
         Layout.preferredWidth: dismissLabel.implicitWidth + Style.space(16)
         Layout.preferredHeight: Math.max(Style.space(26), dismissLabel.implicitHeight + Style.space(8))
@@ -935,6 +1457,9 @@ Item {
 
         required property int index
         required property string key
+        required property bool isLive
+        required property int senderPid
+        required property string source
         required property string app
         required property string appIcon
         required property string summary
@@ -944,6 +1469,7 @@ Item {
         required property string file
         required property string glyph
         required property string execArgv
+        required property string execActions
         required property int urgency
         required property double timestamp
         required property int originalId
@@ -951,6 +1477,7 @@ Item {
         readonly property bool opens: root.canOpen(card)
         readonly property bool selected: root.cursorActive && card.index === root.cursorIndex
         readonly property string bodyText: root.readableBody(body)
+        readonly property var cardActions: root.cardActionsFor(card.execActions, card.key, card.isLive, root.serviceRefsRevision)
         readonly property string resolvedIcon: root.resolveNotificationIcon(card.image, card.appIcon, card.app)
         readonly property string effectiveGlyph: {
           if (card.glyph !== "") return card.glyph
@@ -965,7 +1492,7 @@ Item {
         readonly property bool hasPreview: previewSource !== "" && previewImg.status === Image.Ready
 
         width: notificationList.width - notificationList.lane
-        implicitHeight: cardContent.implicitHeight + Style.space(16)
+        implicitHeight: cardContent.implicitHeight + Style.space(20)
         radius: root.cardRadius
 
         HoverHandler { id: cardHover }
@@ -1215,6 +1742,65 @@ Item {
                 layer.smooth: true
               }
             }
+
+            // Notification action buttons (Omarchy --action exec actions & live sender actions)
+            Flow {
+              id: actionFlow
+              Layout.fillWidth: true
+              Layout.topMargin: Style.space(4)
+              spacing: Style.space(6)
+              visible: card.cardActions.length > 0
+
+              Repeater {
+                model: card.cardActions
+
+                BorderSurface {
+                  id: actionPill
+                  required property var modelData
+                  width: Math.min(actionFlow.width, actionLabel.implicitWidth + Style.space(14))
+                  height: Math.max(Style.space(22), actionLabel.implicitHeight + Style.space(6))
+                  radius: Math.min(Style.space(5), root.cardRadius)
+                  color: actionMouse.containsMouse
+                    ? Style.selectedFillFor(root.foreground, Color.accent)
+                    : "transparent"
+                  borderSpec: Border.flat(actionMouse.containsMouse
+                    ? Style.selectedBorderFor(root.foreground, Color.accent)
+                    : root.borderColor, Style.normalBorderWidth)
+
+                  Text {
+                    id: actionLabel
+                    textFormat: Text.PlainText
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.leftMargin: Style.space(7)
+                    anchors.rightMargin: Style.space(7)
+                    horizontalAlignment: Text.AlignHCenter
+                    text: actionPill.modelData.label
+                    elide: Text.ElideRight
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    color: actionMouse.containsMouse
+                      ? Style.selectedStateColor(root.foreground, Color.accent)
+                      : root.foreground
+                  }
+
+                  MouseArea {
+                    id: actionMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      if (actionPill.modelData.kind === "exec") {
+                        root.runNotificationExecAction(card.index, actionPill.modelData.index)
+                      } else {
+                        root.invokeNotificationAction(card.index, actionPill.modelData.id)
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -1232,7 +1818,7 @@ Item {
         Text {
           textFormat: Text.PlainText
           Layout.alignment: Qt.AlignHCenter
-          text: "󰂚"
+          text: root.doNotDisturb ? "󰂛" : "󰂚"
           color: root.borderColor
           font.family: root.fontFamily
           font.pixelSize: Style.font.displayLarge

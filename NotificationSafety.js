@@ -7,7 +7,15 @@ var MAX_BODY = 32768
 var MAX_URL = 4096
 var MAX_IMAGE_PATH = 1024
 var MAX_EXEC_ARGS = 32
+var MAX_ACTIONS = 16
+var MAX_EXEC_ACTIONS = 3
+var MAX_CARD_ACTIONS = 6
+var MAX_ACTION_LABEL = 256
+var MAX_ACTION_ID = 256
+var MAX_SOURCE = 253
+var MAX_QUIET_BYTES = 262144
 var MAX_HISTORY_ENTRIES = 30
+var MAX_SCAN_ENTRIES = 250
 var MAX_TOMBSTONE_KEYS = 500
 
 var KEY_REGEX = /^[A-Za-z0-9_-]{1,120}$/
@@ -168,28 +176,32 @@ function desktopLookupCandidates(value, includeCompact) {
 // lengths, no NUL byte, and argv[0] cannot begin with '-'.
 function parseExecArgv(value) {
   if (value === null || value === undefined) return null
+  var parsed
   if (Array.isArray(value)) {
+    // Bound array length before touching elements so hostile arrays never
+    // trigger large JSON.stringify allocations on the GUI thread.
+    if (value.length === 0 || value.length > MAX_EXEC_ARGS) return null
+    parsed = value
+  } else {
+    var text = String(value || "")
+    if (!text || text.length > MAX_BODY) return null
     try {
-      value = JSON.stringify(value)
+      parsed = JSON.parse(text)
     } catch (e) {
       return null
     }
+    if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > MAX_EXEC_ARGS) return null
   }
-  var text = String(value || "")
-  if (!text || text.length > MAX_BODY) return null
-
-  var parsed
-  try {
-    parsed = JSON.parse(text)
-  } catch (e) {
-    return null
-  }
-  if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > MAX_EXEC_ARGS) return null
+  var out = []
+  var totalChars = 0
   for (var i = 0; i < parsed.length; i++) {
     if (typeof parsed[i] !== "string" || parsed[i].length > MAX_URL || parsed[i].indexOf("\u0000") >= 0) return null
+    totalChars += parsed[i].length
+    if (totalChars > MAX_BODY) return null
+    out.push(parsed[i])
   }
-  if (!parsed[0] || parsed[0].charAt(0) === "-") return null
-  return parsed
+  if (!out[0] || out[0].charAt(0) === "-") return null
+  return out
 }
 
 function extractMediaFilePath(value) {
@@ -294,6 +306,321 @@ function readableBody(value) {
     .trim()
 }
 
+function hasNativeEntryStore(service) {
+  if (!service) return false
+  return Array.isArray(service.liveEntries)
+    || Array.isArray(service.historyEntries)
+    || typeof service.currentHistory === "function"
+}
+
+function hasNativeDndControl(service) {
+  if (!service) return false
+  return typeof service.setDoNotDisturb === "function"
+    && typeof service.doNotDisturb === "boolean"
+}
+
+function normalizeTimestamp(entry) {
+  if (!entry || typeof entry !== "object") return 0
+  if (typeof entry.timestamp === "number" && isFinite(entry.timestamp) && entry.timestamp >= 0) {
+    return Math.floor(entry.timestamp)
+  }
+  if (typeof entry.ts === "number" && isFinite(entry.ts) && entry.ts >= 0) {
+    return Math.floor(entry.ts * 1000)
+  }
+  if (typeof entry.key === "string") {
+    var keyStamp = Number(entry.key.split("-")[0] || 0)
+    if (isFinite(keyStamp) && keyStamp > 0) return Math.floor(keyStamp)
+  }
+  return 0
+}
+
+function parseExecActions(value) {
+  if (value === null || value === undefined || value === "") return null
+  var parsed
+  if (Array.isArray(value)) {
+    if (value.length === 0 || value.length > MAX_EXEC_ACTIONS) return null
+    parsed = value
+  } else {
+    var text = String(value || "")
+    if (!text || text.length > MAX_BODY) return null
+    try {
+      parsed = JSON.parse(text)
+    } catch (e) {
+      return null
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > MAX_EXEC_ACTIONS) return null
+  }
+
+  var out = []
+  for (var i = 0; i < parsed.length; i++) {
+    var entry = parsed[i]
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null
+    if (typeof entry.label !== "string") return null
+    var label = entry.label.slice(0, MAX_ACTION_LABEL)
+    if (!label.trim() || containsControlChars(label)) return null
+    var argv = parseExecArgv(entry.argv)
+    if (!argv) return null
+    out.push({ label: label.trim(), argv: argv })
+  }
+  return out
+}
+
+function sanitizeSenderActions(actions) {
+  if (!Array.isArray(actions)) return []
+  var out = []
+  var seen = Object.create(null)
+  var limit = Math.min(actions.length, MAX_ACTIONS)
+  for (var i = 0; i < limit; i++) {
+    var a = actions[i]
+    if (!a || typeof a !== "object") continue
+    var id = typeof a.id === "string" ? a.id : (typeof a.identifier === "string" ? a.identifier : "")
+    if (!id || id.length > MAX_ACTION_ID || containsControlChars(id)) continue
+    if (id === "default" || /^settings$/i.test(id)) continue
+    if (seen[id]) continue
+    var rawText = typeof a.text === "string" && a.text.trim() ? a.text : id
+    var label = bounded(rawText, MAX_ACTION_LABEL).replace(/[\x00-\x1f\x7f-\x9f]+/g, " ").trim()
+    if (!label || /^settings$/i.test(label)) continue
+    seen[id] = true
+    out.push({ id: id, text: label })
+  }
+  return out
+}
+
+function buildCardActions(execActionsValue, senderActions) {
+  var out = []
+  var execList = parseExecActions(execActionsValue) || []
+  for (var e = 0; e < execList.length && out.length < MAX_CARD_ACTIONS; e++) {
+    out.push({ kind: "exec", index: e, label: execList[e].label, argv: execList[e].argv })
+  }
+  var senderList = sanitizeSenderActions(senderActions)
+  for (var s = 0; s < senderList.length && out.length < MAX_CARD_ACTIONS; s++) {
+    out.push({ kind: "action", id: senderList[s].id, label: senderList[s].text })
+  }
+  return out
+}
+
+function parseQuietState(raw) {
+  var text = typeof raw === "string" ? raw.trim() : ""
+  if (!text || text.length > MAX_QUIET_BYTES) return null
+  var parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch (e) {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  return { dnd: parsed.dnd === true }
+}
+
+function parseSeenTimestamp(raw) {
+  var text = typeof raw === "string" ? raw.trim() : ""
+  if (!/^[0-9]{1,16}$/.test(text)) return 0
+  var n = Number(text)
+  return isFinite(n) && n >= 0 ? Math.floor(n) : 0
+}
+
+function collectNotificationEntries(liveEntries, historyEntries, tombstone, maxEntries) {
+  var tb = normalizeTombstone(tombstone)
+  var dismissedSet = Object.create(null)
+  for (var d = 0; d < tb.dismissedKeys.length; d++) dismissedSet[tb.dismissedKeys[d]] = true
+
+  var seen = Object.create(null)
+  var candidates = []
+
+  // First pass: inspect only identity + timestamp, bounded per source list so
+  // floods never parse execArgv/execActions or copy 32 KB bodies for entries
+  // outside the top display window.
+  function scan(list, isLive, takeTail) {
+    if (!Array.isArray(list) || list.length === 0) return
+    var start = takeTail && list.length > MAX_SCAN_ENTRIES ? list.length - MAX_SCAN_ENTRIES : 0
+    var end = takeTail ? list.length : Math.min(list.length, MAX_SCAN_ENTRIES)
+    for (var i = start; i < end; i++) {
+      var entry = list[i]
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue
+      if (entry.key === undefined && entry.id === undefined && entry.originalId === undefined
+          && entry.ts === undefined && entry.timestamp === undefined) continue
+
+      var origId = Number(entry.originalId || entry.id || 0)
+      if (!isFinite(origId) || origId < 0) origId = 0
+      origId = Math.floor(origId)
+
+      var stamp = normalizeTimestamp(entry)
+      var key = resolveEntryKey(entry, stamp, origId)
+      if (!key) continue
+      if (seen[key]) continue
+      seen[key] = true
+
+      if (tb.clearedBefore > 0 && stamp <= tb.clearedBefore) continue
+      if (dismissedSet[key] === true) continue
+
+      candidates.push({
+        entry: entry,
+        key: key,
+        origId: origId,
+        isLive: isLive === true,
+        timestamp: stamp
+      })
+    }
+  }
+
+  // Service.qml keeps liveEntries oldest-first and historyEntries newest-first.
+  scan(liveEntries, true, true)
+  scan(historyEntries, false, false)
+
+  candidates.sort(function(a, b) {
+    if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp
+    if (a.isLive !== b.isLive) return a.isLive ? -1 : 1
+    return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)
+  })
+
+  var limit = maxEntries === undefined ? MAX_HISTORY_ENTRIES : maxEntries
+  var keepCount = (typeof limit === "number" && isFinite(limit) && limit >= 0)
+    ? Math.min(candidates.length, limit)
+    : candidates.length
+
+  var out = []
+  for (var k = 0; k < keepCount; k++) {
+    var item = candidates[k]
+    var entry = item.entry
+
+    var parsedArgv = parseExecArgv(entry.execArgv)
+    var argvStr = parsedArgv
+      ? JSON.stringify(parsedArgv)
+      : (typeof entry.execArgv === "string" ? bounded(entry.execArgv, MAX_BODY) : "")
+
+    var parsedExecActions = parseExecActions(entry.execActions)
+    var execActionsStr = parsedExecActions ? JSON.stringify(parsedExecActions) : ""
+
+    var pid = Number(entry.senderPid || 0)
+    if (!isFinite(pid) || pid < 0) pid = 0
+    pid = Math.floor(pid)
+
+    var urgency = typeof entry.urgency === "number" && isFinite(entry.urgency) ? Math.floor(entry.urgency) : 1
+    if (urgency < 0 || urgency > 2) urgency = 1
+
+    out.push({
+      key: item.key,
+      id: item.origId,
+      originalId: item.origId,
+      isLive: item.isLive,
+      senderPid: pid,
+      source: bounded(String(entry.source || ""), MAX_SOURCE),
+      app: bounded(String(entry.app || ""), MAX_APP_NAME),
+      appIcon: bounded(String(entry.appIcon || ""), MAX_APP_NAME),
+      summary: bounded(String(entry.summary || ""), MAX_SUMMARY),
+      body: bounded(String(entry.body || ""), MAX_BODY),
+      image: typeof entry.image === "string" ? bounded(entry.image, MAX_IMAGE_PATH * 3) : "",
+      preview: typeof entry.preview === "string" ? bounded(entry.preview, MAX_IMAGE_PATH * 3) : "",
+      file: typeof entry.file === "string" ? bounded(entry.file, MAX_IMAGE_PATH * 3) : "",
+      exec: typeof entry.exec === "string" ? bounded(entry.exec, MAX_BODY) : "",
+      glyph: safeGlyph(entry.glyph),
+      execArgv: argvStr,
+      execActions: execActionsStr,
+      urgency: urgency,
+      timestamp: item.timestamp
+    })
+  }
+  return out
+}
+
+// Lightweight unread count for the bar's GUI thread: scans only identity and
+// timestamp (capped at MAX_SCAN_ENTRIES per source list) with zero body copies
+// or execArgv/execActions parsing.
+function countUnreadEntries(liveEntries, historyEntries, seenMs, tombstone) {
+  var seen = Number(seenMs || 0)
+  if (!isFinite(seen) || seen < 0) seen = 0
+  seen = Math.floor(seen)
+
+  var tb = normalizeTombstone(tombstone)
+  var dismissedSet = Object.create(null)
+  for (var d = 0; d < tb.dismissedKeys.length; d++) dismissedSet[tb.dismissedKeys[d]] = true
+
+  var seenKeys = Object.create(null)
+  var count = 0
+
+  function countList(list, takeTail) {
+    if (!Array.isArray(list) || list.length === 0) return
+    var start = takeTail && list.length > MAX_SCAN_ENTRIES ? list.length - MAX_SCAN_ENTRIES : 0
+    var end = takeTail ? list.length : Math.min(list.length, MAX_SCAN_ENTRIES)
+    for (var i = start; i < end; i++) {
+      var entry = list[i]
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue
+      if (entry.key === undefined && entry.id === undefined && entry.originalId === undefined
+          && entry.ts === undefined && entry.timestamp === undefined) continue
+
+      var origId = Number(entry.originalId || entry.id || 0)
+      if (!isFinite(origId) || origId < 0) origId = 0
+      origId = Math.floor(origId)
+
+      var stamp = normalizeTimestamp(entry)
+      var key = resolveEntryKey(entry, stamp, origId)
+      if (!key || seenKeys[key]) continue
+      seenKeys[key] = true
+
+      if (stamp <= seen) continue
+      if (tb.clearedBefore > 0 && stamp <= tb.clearedBefore) continue
+      if (dismissedSet[key] === true) continue
+      count += 1
+    }
+  }
+
+  countList(liveEntries, true)
+  countList(historyEntries, false)
+  return count
+}
+
+function extractMediaCandidates(entries) {
+  if (!Array.isArray(entries)) return []
+  var out = []
+  var seen = Object.create(null)
+
+  function pushPath(raw) {
+    var p = localImagePath(raw)
+    if (!p || seen[p]) return
+    seen[p] = true
+    out.push(p)
+  }
+
+  for (var i = 0; i < entries.length; i++) {
+    var entry = entries[i]
+    if (!entry || typeof entry !== "object") continue
+    if (entry.image) pushPath(entry.image)
+    if (entry.preview) pushPath(entry.preview)
+    if (entry.file) pushPath(entry.file)
+    var media = extractMediaFilePath(entry.file || entry.execArgv || entry.exec)
+    if (media) pushPath(media)
+  }
+  return out
+}
+
+function entriesSignature(entries, dayFn) {
+  if (!Array.isArray(entries) || entries.length === 0) return "[]"
+  var parts = []
+  for (var i = 0; i < entries.length; i++) {
+    var e = entries[i]
+    parts.push([
+      e.key,
+      e.timestamp,
+      e.isLive ? 1 : 0,
+      e.urgency,
+      e.app,
+      e.appIcon,
+      e.source,
+      e.senderPid,
+      e.summary,
+      e.body,
+      e.glyph,
+      e.execArgv,
+      e.execActions,
+      e.image,
+      e.preview,
+      e.file,
+      typeof dayFn === "function" ? dayFn(e.timestamp) : ""
+    ])
+  }
+  return JSON.stringify(parts)
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     MAX_APP_NAME: MAX_APP_NAME,
@@ -302,7 +629,15 @@ if (typeof module !== "undefined" && module.exports) {
     MAX_URL: MAX_URL,
     MAX_IMAGE_PATH: MAX_IMAGE_PATH,
     MAX_EXEC_ARGS: MAX_EXEC_ARGS,
+    MAX_ACTIONS: MAX_ACTIONS,
+    MAX_EXEC_ACTIONS: MAX_EXEC_ACTIONS,
+    MAX_CARD_ACTIONS: MAX_CARD_ACTIONS,
+    MAX_ACTION_LABEL: MAX_ACTION_LABEL,
+    MAX_ACTION_ID: MAX_ACTION_ID,
+    MAX_SOURCE: MAX_SOURCE,
+    MAX_QUIET_BYTES: MAX_QUIET_BYTES,
     MAX_HISTORY_ENTRIES: MAX_HISTORY_ENTRIES,
+    MAX_SCAN_ENTRIES: MAX_SCAN_ENTRIES,
     MAX_TOMBSTONE_KEYS: MAX_TOMBSTONE_KEYS,
     KEY_REGEX: KEY_REGEX,
     ICON_NAME_REGEX: ICON_NAME_REGEX,
@@ -325,9 +660,21 @@ if (typeof module !== "undefined" && module.exports) {
     themedIconCandidates: themedIconCandidates,
     desktopLookupCandidates: desktopLookupCandidates,
     parseExecArgv: parseExecArgv,
+    parseExecActions: parseExecActions,
+    sanitizeSenderActions: sanitizeSenderActions,
+    buildCardActions: buildCardActions,
     extractMediaFilePath: extractMediaFilePath,
     normalizeTombstone: normalizeTombstone,
     isEntryDismissed: isEntryDismissed,
-    readableBody: readableBody
+    readableBody: readableBody,
+    hasNativeEntryStore: hasNativeEntryStore,
+    hasNativeDndControl: hasNativeDndControl,
+    normalizeTimestamp: normalizeTimestamp,
+    parseQuietState: parseQuietState,
+    parseSeenTimestamp: parseSeenTimestamp,
+    collectNotificationEntries: collectNotificationEntries,
+    countUnreadEntries: countUnreadEntries,
+    extractMediaCandidates: extractMediaCandidates,
+    entriesSignature: entriesSignature
   }
 }

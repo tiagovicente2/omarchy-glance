@@ -1407,9 +1407,12 @@ Panel {
           Layout.fillHeight: true
           Layout.preferredWidth: Style.space(380)
           Layout.minimumWidth: Style.space(220)
-          notificationService: root.bar && root.bar.shell
-            ? root.bar.shell.firstPartyServiceFor("omarchy.notifications")
-            : null
+          notificationService: {
+            if (!root.bar || !root.bar.shell || typeof root.bar.shell.firstPartyServiceFor !== "function")
+              return null
+            var _services = root.bar.shell.services
+            return root.bar.shell.firstPartyServiceFor("omarchy.notifications")
+          }
           foreground: root.contentForeground
           fontFamily: root.contentFontFamily
           onNotificationActivated: root.close()

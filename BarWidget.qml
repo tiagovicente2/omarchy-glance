@@ -5,6 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
+import "NotificationSafety.js" as Safety
 
 // Date/time label for the bar, and the host for the calendar popup.
 //
@@ -243,8 +244,29 @@ BarWidget {
 
   property int unreadCount: 0
 
+  readonly property var notificationService: {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.firstPartyServiceFor !== "function")
+      return null
+    var _services = root.bar.shell.services
+    return root.bar.shell.firstPartyServiceFor("omarchy.notifications")
+  }
+  readonly property bool hasNativeNotifications: Safety.hasNativeEntryStore(notificationService)
+
+  readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || ((Quickshell.env("HOME") || "") + "/.local/state")
+  readonly property string glanceStateDir: stateHome + "/omarchy-glance"
+  property double nativeSeenMs: 0
+  property var nativeTombstone: ({ clearedBefore: 0, dismissedKeys: [] })
+  property bool nativeCounting: false
+
   readonly property string unreadScript:
     Qt.resolvedUrl("bin/glance-unread").toString().replace(/^file:\/\//, "")
+
+  function broadcastUnreadCount(count) {
+    root.unreadCount = count
+    var others = root.peers()
+    for (var i = 0; i < others.length; i++)
+      if (typeof others[i].setUnreadCount === "function") others[i].setUnreadCount(count)
+  }
 
   // Only the leader counts; it pushes the result to every other copy.
   function checkUnread() {
@@ -254,30 +276,100 @@ BarWidget {
         if (others[i].leads && typeof others[i].checkUnread === "function") others[i].checkUnread()
       return
     }
+    if (Safety.hasNativeEntryStore(root.notificationService)) {
+      if (root.nativeCounting) return
+      root.nativeCounting = true
+      try {
+        if (root.opened) {
+          root.broadcastUnreadCount(0)
+        } else {
+          var svc = root.notificationService
+          var live = Array.isArray(svc.liveEntries) ? svc.liveEntries : []
+          var hist = typeof svc.currentHistory === "function"
+            ? svc.currentHistory()
+            : (Array.isArray(svc.historyEntries) ? svc.historyEntries : [])
+          var count = Safety.countUnreadEntries(live, hist, root.nativeSeenMs, root.nativeTombstone)
+          root.broadcastUnreadCount(count)
+        }
+      } finally {
+        root.nativeCounting = false
+      }
+      return
+    }
     if (unreadProc.running) return
     unreadProc.command = [unreadScript, "unread"]
     unreadProc.running = true
   }
 
   function markSeen() {
-    root.unreadCount = 0
+    var now = Math.floor(Date.now())
+    root.nativeSeenMs = Math.max(root.nativeSeenMs, now)
+    root.broadcastUnreadCount(0)
     if (markSeenProc.running) return
-    markSeenProc.command = [unreadScript, "mark-seen"]
+    markSeenProc.command = [unreadScript, "mark-seen", String(now)]
     markSeenProc.running = true
+  }
+
+  // Coalesce bursts of notification signals so a flooding sender never makes
+  // the bar recount on every single arrival on the GUI thread.
+  Timer {
+    id: nativeUnreadDebounce
+    interval: 50
+    repeat: false
+    onTriggered: {
+      if (root.leads && Safety.hasNativeEntryStore(root.notificationService))
+        root.checkUnread()
+    }
+  }
+
+  function scheduleNativeUnreadCheck() {
+    if (root.leads && Safety.hasNativeEntryStore(root.notificationService) && !nativeUnreadDebounce.running)
+      nativeUnreadDebounce.start()
+  }
+
+  Connections {
+    target: root.notificationService
+    ignoreUnknownSignals: true
+    function onLiveEntriesChanged() { root.scheduleNativeUnreadCheck() }
+    function onHistoryEntriesChanged() { root.scheduleNativeUnreadCheck() }
+  }
+
+  FileView {
+    id: nativeSeenFile
+    path: root.leads && root.hasNativeNotifications ? (root.glanceStateDir + "/seen") : ""
+    watchChanges: true
+    printErrors: false
+    onLoaded: {
+      root.nativeSeenMs = Math.max(root.nativeSeenMs, Safety.parseSeenTimestamp(text()))
+      root.checkUnread()
+    }
+    onLoadFailed: root.checkUnread()
+    onFileChanged: reload()
+  }
+
+  FileView {
+    id: nativeTombstoneFile
+    path: root.leads && root.hasNativeNotifications ? (root.glanceStateDir + "/tombstone.json") : ""
+    watchChanges: true
+    printErrors: false
+    onLoaded: {
+      root.nativeTombstone = Safety.normalizeTombstone(text())
+      root.checkUnread()
+    }
+    onLoadFailed: root.checkUnread()
+    onFileChanged: reload()
   }
 
   Process {
     id: unreadProc
     stdout: StdioCollector {
       onStreamFinished: {
+        if (Safety.hasNativeEntryStore(root.notificationService)) return
         try {
           var data = JSON.parse(text)
           if (data && data.ok === true) {
             var count = Math.max(0, Math.floor(Number(data.unread) || 0))
-            root.unreadCount = count
-            var others = root.peers()
-            for (var i = 0; i < others.length; i++)
-              if (typeof others[i].setUnreadCount === "function") others[i].setUnreadCount(count)
+            root.broadcastUnreadCount(count)
           }
         } catch (e) {}
       }
@@ -290,6 +382,7 @@ BarWidget {
 
   // The watcher reports every change (inotify, or its own five-second poll
   // when inotifywait is missing), so no timer is needed while it runs.
+  // Skipped entirely when the live native Service.qml is available.
   // Cleared when the watcher exits and set again by restartWatch, so
   // `running` stays a binding and a copy that stops leading stops watching.
   property bool watchArmed: true
@@ -297,7 +390,7 @@ BarWidget {
   Process {
     id: watchProc
     command: [root.unreadScript, "watch"]
-    running: root.leads && root.watchArmed
+    running: root.leads && root.watchArmed && !root.hasNativeNotifications
     stdout: SplitParser {
       onRead: function(line) {
         root.checkUnread()
@@ -319,15 +412,16 @@ BarWidget {
     onTriggered: root.watchArmed = true
   }
 
-  // Only while the watcher is down (between a crash and its restart).
+  // Only while the fallback watcher is down (between a crash and its restart).
   Timer {
     interval: 10000
-    running: root.leads && !watchProc.running
+    running: root.leads && !watchProc.running && !root.hasNativeNotifications
     repeat: true
     onTriggered: root.checkUnread()
   }
 
   onLeadsChanged: if (root.leads) root.checkUnread()
+  onHasNativeNotificationsChanged: if (root.leads) root.checkUnread()
 
   WidgetButton {
     id: button

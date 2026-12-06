@@ -452,12 +452,14 @@ test("NotificationHistory.qml historyLoader checks regular files, rejects FIFOs/
 
   // Verify Component.onCompleted calls reload(), not refresh()
   assert.match(qml, /Component\.onCompleted:\s*reload\(\)/)
-  // Verify nonexistent stock calls are gone. Plugins get no handle on the
-  // service's history (only a do-not-disturb proxy), so dismissal goes
-  // through the tombstone and the public notifications IPC target.
+  // Verify nonexistent stock calls and internal history mutations stay absent:
+  // Glance reads liveEntries/historyEntries reactively (never mutates them or
+  // calls saveSoon), uses Service.qml's public methods when present, and keeps
+  // the tombstone + public IPC fallback intact.
   assert.equal(qml.includes("clearHistory"), false)
   assert.equal(qml.includes("notifications clear"), false)
-  assert.equal(/notificationService\.(historyEntries|liveEntries|saveSoon)/.test(qml), false)
+  assert.equal(qml.includes("saveSoon"), false)
+  assert.equal(/notificationService\.(historyEntries|liveEntries)\s*=/.test(qml), false)
   assert.match(qml, /\["omarchy-shell", "-q", "notifications", "dismissAll"\]/)
   assert.match(qml, /"clear-all"|clear-all/)
   assert.match(qml, /dismiss-key/)
@@ -712,5 +714,330 @@ test("NotificationHistory.replaceHistory skips identical payloads", () => {
   assert.match(fn, /payloadText === root\.lastHistoryPayload && historyModel\.count > 0\) return/)
   // Local edits reset the cache so the next load always applies.
   assert.match(qml.slice(qml.indexOf("function dismissAll("), qml.indexOf("function isFocusableApp(")), /lastHistoryPayload = ""/)
-  assert.match(qml.slice(qml.indexOf("function dismissHistoryEntry("), qml.indexOf("function parseExecArgv(") > 0 ? qml.indexOf("function parseExecArgv(") : undefined), /lastHistoryPayload = ""/)
+  assert.match(qml.slice(qml.indexOf("function dismissHistoryKey("), qml.indexOf("function senderActionsFor(")), /lastHistoryPayload = ""/)
+})
+
+test("native service capability detection distinguishes full Service.qml, DND proxy, and null", () => {
+  assert.equal(Safety.hasNativeEntryStore(null), false)
+  assert.equal(Safety.hasNativeEntryStore({}), false)
+  assert.equal(Safety.hasNativeDndControl(null), false)
+  assert.equal(Safety.hasNativeDndControl({}), false)
+
+  // Narrow PluginFirstPartyServiceApi proxy: DND only, no entry arrays
+  const dndProxy = { doNotDisturb: false, setDoNotDisturb() {} }
+  assert.equal(Safety.hasNativeEntryStore(dndProxy), false)
+  assert.equal(Safety.hasNativeDndControl(dndProxy), true)
+
+  // Full native omarchy.notifications Service.qml
+  const fullService = {
+    liveEntries: [],
+    historyEntries: [],
+    currentHistory() { return [] },
+    doNotDisturb: true,
+    setDoNotDisturb() {}
+  }
+  assert.equal(Safety.hasNativeEntryStore(fullService), true)
+  assert.equal(Safety.hasNativeDndControl(fullService), true)
+})
+
+test("parseExecActions, sanitizeSenderActions, and buildCardActions validate and bound actions", () => {
+  const validExec = [
+    { label: "Open folder", argv: ["xdg-open", "/tmp"] },
+    { label: "Copy", argv: ["wl-copy", "hello"] }
+  ]
+  assert.deepEqual(Safety.parseExecActions(JSON.stringify(validExec)), validExec)
+  assert.deepEqual(Safety.parseExecActions(validExec), validExec)
+
+  // Reject malformed / oversized / unsafe execActions
+  assert.equal(Safety.parseExecActions(""), null)
+  assert.equal(Safety.parseExecActions("[]"), null)
+  assert.equal(Safety.parseExecActions([{ label: "", argv: ["true"] }]), null)
+  assert.equal(Safety.parseExecActions([{ label: "Bad\nLabel", argv: ["true"] }]), null)
+  assert.equal(Safety.parseExecActions([{ label: "Dash", argv: ["-rf", "/"] }]), null)
+  assert.equal(
+    Safety.parseExecActions([
+      { label: "1", argv: ["a"] },
+      { label: "2", argv: ["b"] },
+      { label: "3", argv: ["c"] },
+      { label: "4", argv: ["d"] }
+    ]),
+    null
+  )
+
+  // Sender actions exclude default/settings, deduplicate, and strip control chars
+  const sender = Safety.sanitizeSenderActions([
+    { id: "default", text: "Open" },
+    { id: "settings", text: "Settings" },
+    { id: "cfg", text: "Settings" },
+    { id: "reply", text: "Reply\nNow" },
+    { id: "reply", text: "Duplicate" },
+    { id: "bad\nid", text: "Nope" },
+    { id: "archive", text: "<b>Archive</b>" }
+  ])
+  assert.deepEqual(sender, [
+    { id: "reply", text: "Reply Now" },
+    { id: "archive", text: "<b>Archive</b>" }
+  ])
+
+  const combined = Safety.buildCardActions(JSON.stringify(validExec), sender)
+  assert.equal(combined.length, 4)
+  assert.deepEqual(
+    combined.map((c) => ({ kind: c.kind, label: c.label })),
+    [
+      { kind: "exec", label: "Open folder" },
+      { kind: "exec", label: "Copy" },
+      { kind: "action", label: "Reply Now" },
+      { kind: "action", label: "<b>Archive</b>" }
+    ]
+  )
+})
+
+test("collectNotificationEntries and countUnreadEntries merge live + history, respect tombstones, and dedupe", () => {
+  const live = [
+    {
+      key: "k_live",
+      originalId: 10,
+      senderPid: 4242,
+      source: "app.slack.com",
+      app: "Slack",
+      summary: "Live update",
+      body: "Fresh body",
+      ts: 5000.25,
+      urgency: 2,
+      execActions: JSON.stringify([{ label: "Mark read", argv: ["true"] }])
+    },
+    { key: "../bad", summary: "Traversal", ts: 9000 }
+  ]
+  const history = [
+    // Duplicate key of live entry: live copy must win
+    { key: "k_live", app: "Slack", summary: "Stale copy", ts: 4000 },
+    { key: "k_hist_new", app: "Mail", summary: "Unread mail", ts: 4500 },
+    { key: "k_dismissed", app: "Chat", summary: "Dismissed", ts: 4800 },
+    { key: "k_cleared", app: "Chat", summary: "Old cleared", ts: 1000 }
+  ]
+  const tombstone = { clearedBefore: 2000000, dismissedKeys: ["k_dismissed"] }
+
+  const entries = Safety.collectNotificationEntries(live, history, tombstone, 30)
+  assert.deepEqual(
+    entries.map((e) => ({ key: e.key, isLive: e.isLive, summary: e.summary, ts: e.timestamp })),
+    [
+      { key: "k_live", isLive: true, summary: "Live update", ts: 5000250 },
+      { key: "k_hist_new", isLive: false, summary: "Unread mail", ts: 4500000 }
+    ]
+  )
+  assert.equal(entries[0].senderPid, 4242)
+  assert.equal(entries[0].source, "app.slack.com")
+  assert.equal(entries[0].urgency, 2)
+  assert.equal(Safety.parseExecActions(entries[0].execActions)[0].label, "Mark read")
+
+  // Unread counting across seen threshold
+  assert.equal(Safety.countUnreadEntries(live, history, 0, tombstone), 2)
+  assert.equal(Safety.countUnreadEntries(live, history, 4500000, tombstone), 1)
+  assert.equal(Safety.countUnreadEntries(live, history, 5000250, tombstone), 0)
+
+  // Unread counting is not truncated by the 30-entry display cap
+  const many = Array.from({ length: 45 }, (_, i) => ({
+    key: `bulk_${i}`,
+    ts: 6000 + i,
+    summary: `Msg ${i}`
+  }))
+  assert.equal(Safety.collectNotificationEntries([], many, null, 30).length, 30)
+  assert.equal(Safety.countUnreadEntries([], many, 0, null), 45)
+
+  // Signature stability
+  const sig1 = Safety.entriesSignature(entries, (ts) => `d:${ts}`)
+  const sig2 = Safety.entriesSignature(entries, (ts) => `d:${ts}`)
+  const sig3 = Safety.entriesSignature(entries, (ts) => `other:${ts}`)
+  assert.equal(sig1, sig2)
+  assert.notEqual(sig1, sig3)
+})
+
+test("parseQuietState, parseSeenTimestamp, and extractMediaCandidates validate inputs", () => {
+  assert.deepEqual(Safety.parseQuietState('{"dnd":true}\n'), { dnd: true })
+  assert.deepEqual(Safety.parseQuietState('{"dnd":false}'), { dnd: false })
+  assert.deepEqual(Safety.parseQuietState('{"dnd":"true"}'), { dnd: false })
+  assert.equal(Safety.parseQuietState(""), null)
+  assert.equal(Safety.parseQuietState("not json"), null)
+  assert.equal(Safety.parseQuietState("[]"), null)
+  assert.equal(Safety.parseQuietState(" ".repeat(Safety.MAX_QUIET_BYTES + 1)), null)
+
+  assert.equal(Safety.parseSeenTimestamp("1700000000000\n"), 1700000000000)
+  assert.equal(Safety.parseSeenTimestamp("0"), 0)
+  assert.equal(Safety.parseSeenTimestamp("-1"), 0)
+  assert.equal(Safety.parseSeenTimestamp("abc"), 0)
+  assert.equal(Safety.parseSeenTimestamp("1".repeat(17)), 0)
+
+  const candidates = Safety.extractMediaCandidates([
+    {
+      image: "/tmp/a.png",
+      preview: "file:///tmp/b.jpg",
+      execArgv: JSON.stringify(["imv", "/tmp/c.webp"])
+    },
+    {
+      image: "https://evil.example/x.png",
+      file: "/dev/zero",
+      execArgv: JSON.stringify(["mpv", "/tmp/a.png"])
+    }
+  ])
+  assert.deepEqual(candidates, ["/tmp/a.png", "/tmp/b.jpg", "/tmp/c.webp"])
+})
+
+test("NotificationHistory.qml fileVerifierScript verifies regular files over stdin and rejects FIFOs/devices", () => {
+  const qml = fs.readFileSync(HISTORY_QML_PATH, "utf8")
+  const verifierScript = extractQmlStringBlock(
+    qml,
+    "readonly property string fileVerifierScript:",
+    "Process {"
+  )
+
+  // Regression: applyVerifiedFiles must never trim verified paths (a trailing-space
+  // regular file "/tmp/pic.png " must not trust an unchecked FIFO "/tmp/pic.png").
+  const applyStart = qml.indexOf("function applyVerifiedFiles(")
+  const applyEnd = qml.indexOf("readonly property string fileVerifierScript:", applyStart)
+  const applyFn = qml.slice(applyStart, applyEnd)
+  assert.match(applyFn, /Safety\.localImagePath\(lines\[i\]\)/)
+  assert.equal(applyFn.includes("lines[i].trim()"), false)
+
+  withTempDir((tmp) => {
+    const realPng = path.join(tmp, "shot.png")
+    const spacedRealPng = path.join(tmp, "tricky.png ")
+    const trimmedFifoPng = path.join(tmp, "tricky.png")
+    const fifoPng = path.join(tmp, "hang.png")
+    const devLink = path.join(tmp, "zero.png")
+    fs.writeFileSync(realPng, "PNG")
+    fs.writeFileSync(spacedRealPng, "PNG")
+    execFileSync("mkfifo", [trimmedFifoPng])
+    execFileSync("mkfifo", [fifoPng])
+    fs.symlinkSync("/dev/zero", devLink)
+
+    const input = [
+      realPng,
+      spacedRealPng,
+      trimmedFifoPng,
+      fifoPng,
+      devLink,
+      "/proc/self/environ",
+      "/tmp/../etc/passwd",
+      "--end--"
+    ].join("\n") + "\n"
+
+    const rawOut = execFileSync("bash", ["-c", verifierScript], {
+      input,
+      encoding: "utf8"
+    })
+    const lines = rawOut.split("\n").filter((l) => l.length > 0)
+    assert.deepEqual(lines, [realPng, spacedRealPng])
+    const verifiedMap = {}
+    for (const line of lines) {
+      const p = Safety.localImagePath(line)
+      if (p) verifiedMap[p] = true
+    }
+    assert.equal(verifiedMap[spacedRealPng], true)
+    assert.equal(verifiedMap[trimmedFifoPng], undefined)
+  })
+})
+
+test("countUnreadEntries and collectNotificationEntries bound scan cost and skip unused fields", () => {
+  // countUnreadEntries must NEVER touch body, execArgv, or execActions
+  const makePoisonedEntry = (key, ts) => {
+    const entry = { key, ts }
+    for (const field of ["body", "summary", "execArgv", "execActions", "image", "preview"]) {
+      Object.defineProperty(entry, field, {
+        enumerable: true,
+        get() {
+          throw new Error(`unexpected read of ${field} on ${key}`)
+        }
+      })
+    }
+    return entry
+  }
+
+  const poisonedLive = [makePoisonedEntry("p1", 5000), makePoisonedEntry("p2", 6000)]
+  const poisonedHist = [makePoisonedEntry("p3", 4000)]
+  assert.equal(Safety.countUnreadEntries(poisonedLive, poisonedHist, 4500000, null), 2)
+
+  // Entry scan is strictly capped at MAX_SCAN_ENTRIES per list
+  const flood = Array.from({ length: Safety.MAX_SCAN_ENTRIES + 500 }, (_, i) => ({
+    key: `flood_${i}`,
+    ts: 10000 - i
+  }))
+  assert.equal(Safety.countUnreadEntries([], flood, 0, null), Safety.MAX_SCAN_ENTRIES)
+
+  // collectNotificationEntries only normalizes fields for the kept top-N entries
+  const mixed = [
+    { key: "top1", ts: 99999, summary: "Keep", body: "Kept" },
+    makePoisonedEntry("below_cutoff", 1000)
+  ]
+  const kept = Safety.collectNotificationEntries([], mixed, null, 1)
+  assert.equal(kept.length, 1)
+  assert.equal(kept[0].key, "top1")
+
+  // parseExecArgv / parseExecActions reject oversized arrays without serializing them
+  const hugeArray = new Array(10000)
+  hugeArray[0] = "cmd"
+  assert.equal(Safety.parseExecArgv(hugeArray), null)
+  assert.equal(Safety.parseExecActions(hugeArray), null)
+})
+
+test("NotificationHistory.qml dismisses by key before native calls to avoid stale-index deletion", () => {
+  const qml = fs.readFileSync(HISTORY_QML_PATH, "utf8")
+  const keyFnStart = qml.indexOf("function dismissHistoryKey(")
+  const keyFnEnd = qml.indexOf("function dismissHistoryEntry(", keyFnStart)
+  const keyFn = qml.slice(keyFnStart, keyFnEnd)
+
+  // Local removal via indexOfKey must happen BEFORE notificationService.closeToast
+  assert.ok(keyFn.indexOf("indexOfKey(key)") > 0)
+  assert.ok(keyFn.indexOf("historyModel.remove(at)") < keyFn.indexOf("notificationService.closeToast"))
+
+  // Action handlers and openNotification must dismiss by key, never by stale index
+  const invokeFn = qml.slice(qml.indexOf("function invokeNotificationAction("), qml.indexOf("function runNotificationExecAction("))
+  assert.match(invokeFn, /dismissHistoryKey\(/)
+  assert.equal(invokeFn.includes("dismissHistoryEntry("), false)
+
+  const execFn = qml.slice(qml.indexOf("function runNotificationExecAction("), qml.indexOf("function focusNativeWindow("))
+  assert.match(execFn, /dismissHistoryKey\(/)
+  assert.equal(execFn.includes("dismissHistoryEntry("), false)
+
+  const openFn = qml.slice(qml.indexOf("function openNotification("), qml.indexOf("function launchApp("))
+  assert.match(openFn, /dismissHistoryKey\(/)
+  assert.equal(openFn.includes("dismissHistoryEntry("), false)
+})
+
+test("NotificationHistory.qml and BarWidget.qml wire native omarchy.notifications with clean fallback", () => {
+  const historyQml = fs.readFileSync(HISTORY_QML_PATH, "utf8")
+  const barQml = fs.readFileSync(path.join(REPO_ROOT, "BarWidget.qml"), "utf8")
+
+  // Reactive native service wiring in NotificationHistory.qml
+  assert.match(historyQml, /readonly property bool hasNativeEntries:\s*Safety\.hasNativeEntryStore\(notificationService\)/)
+  assert.match(historyQml, /readonly property bool hasNativeDnd:\s*Safety\.hasNativeDndControl\(notificationService\)/)
+  assert.match(historyQml, /ignoreUnknownSignals:\s*true/)
+  assert.match(historyQml, /function onLiveEntriesChanged\(\)/)
+  assert.match(historyQml, /function onHistoryEntriesChanged\(\)/)
+  assert.match(historyQml, /function onRefsRevisionChanged\(\)/)
+  assert.match(historyQml, /svc\.currentHistory\(\)/)
+  assert.match(historyQml, /notificationService\.setDoNotDisturb\(/)
+  assert.match(historyQml, /notificationService\.invokeAction\(/)
+  assert.match(historyQml, /notificationService\.runExecAction\(/)
+  assert.match(historyQml, /notificationService\.closeToast\(/)
+  assert.match(historyQml, /notificationService\.clearAll\("dismissed", true\)/)
+  assert.match(historyQml, /notificationService\.windowForPid\(/)
+  assert.match(historyQml, /notificationService\.windowForSource\(/)
+  assert.match(historyQml, /notificationService\.focusWindow\(/)
+  assert.match(historyQml, /notificationService\.cornerRadius !== undefined/)
+
+  // Reactive native unread tracking in BarWidget.qml with fallback gating & burst debounce
+  assert.match(barQml, /readonly property bool hasNativeNotifications:\s*Safety\.hasNativeEntryStore\(notificationService\)/)
+  assert.match(barQml, /Safety\.countUnreadEntries\(/)
+  assert.match(barQml, /id:\s*nativeUnreadDebounce/)
+  assert.match(barQml, /running:\s*root\.leads && root\.watchArmed && !root\.hasNativeNotifications/)
+  assert.match(barQml, /running:\s*root\.leads && !watchProc\.running && !root\.hasNativeNotifications/)
+
+  // i18n parity for new Do Not Disturb strings
+  const en = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "i18n", "en.json"), "utf8"))
+  const ptBr = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "i18n", "pt-BR.json"), "utf8"))
+  assert.equal(typeof en["notifications.dndEnable"], "string")
+  assert.equal(typeof en["notifications.dndDisable"], "string")
+  assert.equal(typeof ptBr["notifications.dndEnable"], "string")
+  assert.equal(typeof ptBr["notifications.dndDisable"], "string")
+  assert.deepEqual(Object.keys(ptBr).sort(), Object.keys(en).sort())
 })

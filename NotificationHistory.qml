@@ -611,20 +611,26 @@ Item {
     return !!entry
   }
 
-  function dismissHistoryEntry(index, reason, skipServiceClose) {
-    if (index < 0 || index >= historyModel.count) return
-    var entry = historyModel.get(index)
-    if (!entry) return
-
-    var key = String(entry.key || "")
-    var wasLive = entry.isLive === true
-    if (!Safety.isValidKey(key)) {
-      historyModel.remove(index)
-      root.clampCursor()
-      return
+  function indexOfKey(key) {
+    if (!key) return -1
+    for (var i = 0; i < historyModel.count; i++) {
+      if (String(historyModel.get(i).key || "") === key) return i
     }
+    return -1
+  }
+
+  function dismissHistoryKey(key, wasLive, reason, skipServiceClose) {
+    if (!Safety.isValidKey(key)) return
 
     localDismissedKeys[key] = true
+    root.lastHistoryPayload = ""
+
+    // Remove locally by key BEFORE calling into notificationService so a
+    // synchronous onLiveEntriesChanged rebuild cannot shift indices and cause
+    // a later remove(index) to delete the wrong card.
+    var at = indexOfKey(key)
+    if (at >= 0) historyModel.remove(at)
+    root.clampCursor()
 
     if (!skipServiceClose && wasLive && notificationService && typeof notificationService.closeToast === "function") {
       notificationService.closeToast(key, reason || "dismissed", true)
@@ -634,10 +640,23 @@ Item {
       "unreadbin=\"$1\"; key=\"$2\"\n" +
       "[[ -x $unreadbin ]] && \"$unreadbin\" dismiss-key \"$key\" >/dev/null 2>&1 || true",
       "--", unreadBinPath, key])
+  }
 
-    root.lastHistoryPayload = ""
-    historyModel.remove(index)
-    root.clampCursor()
+  function dismissHistoryEntry(index, reason, skipServiceClose) {
+    if (index < 0 || index >= historyModel.count) return
+    var entry = historyModel.get(index)
+    if (!entry) return
+
+    var key = String(entry.key || "")
+    var wasLive = entry.isLive === true
+    if (!Safety.isValidKey(key)) {
+      root.lastHistoryPayload = ""
+      historyModel.remove(index)
+      root.clampCursor()
+      return
+    }
+
+    dismissHistoryKey(key, wasLive, reason, skipServiceClose)
   }
 
   function senderActionsFor(key, revision) {
@@ -661,12 +680,14 @@ Item {
     var id = String(actionId || "")
     if (!id || id.length > Safety.MAX_ACTION_ID || Safety.containsControlChars(id)) return
 
-    var skipClose = false
-    if (entry.isLive && notificationService && typeof notificationService.invokeAction === "function") {
-      notificationService.invokeAction(String(entry.key), id)
-      skipClose = true
+    var key = String(entry.key || "")
+    var wasLive = entry.isLive === true
+    var hasNativeInvoke = wasLive && notificationService && typeof notificationService.invokeAction === "function"
+
+    dismissHistoryKey(key, wasLive, "activated", hasNativeInvoke)
+    if (hasNativeInvoke) {
+      notificationService.invokeAction(key, id)
     }
-    dismissHistoryEntry(index, "activated", skipClose)
     notificationActivated()
   }
 
@@ -678,16 +699,19 @@ Item {
     var idx = Math.floor(Number(actionIndex))
     if (!actions || !isFinite(idx) || idx < 0 || idx >= actions.length) return
 
-    var skipClose = false
-    if (entry.isLive && notificationService && typeof notificationService.runExecAction === "function") {
-      notificationService.runExecAction(String(entry.key), idx)
-      skipClose = true
+    var key = String(entry.key || "")
+    var wasLive = entry.isLive === true
+    var hasNativeRunExec = wasLive && notificationService && typeof notificationService.runExecAction === "function"
+
+    if (hasNativeRunExec) {
+      dismissHistoryKey(key, wasLive, "activated", true)
+      notificationService.runExecAction(key, idx)
     } else {
       var argv = Safety.parseExecArgv(actions[idx].argv)
       if (!argv) return
+      dismissHistoryKey(key, wasLive, "activated", false)
       Util.execArgv(argv)
     }
-    dismissHistoryEntry(index, "activated", skipClose)
     notificationActivated()
   }
 
@@ -711,14 +735,26 @@ Item {
 
   function openNotification(index) {
     if (index < 0 || index >= historyModel.count) return
-    var entry = historyModel.get(index)
-    if (!entry) return
+    var row = historyModel.get(index)
+    if (!row) return
+
+    // Snapshot row fields upfront so no branch reuses a potentially shifted index.
+    var entry = {
+      key: String(row.key || ""),
+      isLive: row.isLive === true,
+      execArgv: row.execArgv,
+      exec: row.exec,
+      file: row.file,
+      senderPid: Number(row.senderPid || 0),
+      source: String(row.source || ""),
+      app: String(row.app || "")
+    }
 
     // 1. If an execArgv command is available, execute it safely first
     var argv = Safety.parseExecArgv(entry.execArgv)
     if (argv) {
       Util.execArgv(argv)
-      dismissHistoryEntry(index, "activated")
+      dismissHistoryKey(entry.key, entry.isLive, "activated")
       notificationActivated()
       return
     }
@@ -726,8 +762,8 @@ Item {
     // 2. For live notifications, invoke the sender's default action (which
     //    also arms Service.qml's Hyprland urgent window-raising handshake)
     if (entry.isLive && notificationService && typeof notificationService.invokeSenderAction === "function") {
-      if (notificationService.invokeSenderAction(String(entry.key), "default")) {
-        dismissHistoryEntry(index, "activated")
+      if (notificationService.invokeSenderAction(entry.key, "default")) {
+        dismissHistoryKey(entry.key, entry.isLive, "activated")
         notificationActivated()
         return
       }
@@ -740,7 +776,7 @@ Item {
     }
     if (filePath !== "" && root.verifiedFiles[filePath] === true) {
       Quickshell.execDetached(["xdg-open", "--", filePath])
-      dismissHistoryEntry(index, "activated")
+      dismissHistoryKey(entry.key, entry.isLive, "activated")
       notificationActivated()
       return
     }
@@ -748,21 +784,21 @@ Item {
     // 4. Raise an existing window natively via Service.qml (PID or source),
     //    otherwise focus or launch the application safely
     if (focusNativeWindow(entry)) {
-      dismissHistoryEntry(index, "activated")
+      dismissHistoryKey(entry.key, entry.isLive, "activated")
       notificationActivated()
       return
     }
 
     if (Safety.isFocusableApp(entry.app)) {
       launchApp(entry.app)
-      dismissHistoryEntry(index, "activated")
+      dismissHistoryKey(entry.key, entry.isLive, "activated")
       notificationActivated()
       return
     }
 
     // 5. System / informational notifications (notify-send, omarchy-action without file, etc.):
     // Clicking acknowledges and dismisses the notification, closing Glance
-    dismissHistoryEntry(index, "activated")
+    dismissHistoryKey(entry.key, entry.isLive, "activated")
     notificationActivated()
   }
 
@@ -1100,7 +1136,9 @@ Item {
     var nextVerified = Object.assign({}, root.verifiedFiles)
     var changed = false
     for (var i = 0; i < lines.length; i++) {
-      var p = Safety.localImagePath(lines[i].trim())
+      // Preserve exact filename bytes (never trim trailing spaces) so a
+      // verified "/tmp/a.png " can never trust an unchecked "/tmp/a.png".
+      var p = Safety.localImagePath(lines[i])
       if (p && nextVerified[p] !== true) {
         nextVerified[p] = true
         changed = true

@@ -310,15 +310,28 @@ BarWidget {
     markSeenProc.running = true
   }
 
+  // Coalesce bursts of notification signals so a flooding sender never makes
+  // the bar recount on every single arrival on the GUI thread.
+  Timer {
+    id: nativeUnreadDebounce
+    interval: 50
+    repeat: false
+    onTriggered: {
+      if (root.leads && Safety.hasNativeEntryStore(root.notificationService))
+        root.checkUnread()
+    }
+  }
+
+  function scheduleNativeUnreadCheck() {
+    if (root.leads && Safety.hasNativeEntryStore(root.notificationService) && !nativeUnreadDebounce.running)
+      nativeUnreadDebounce.start()
+  }
+
   Connections {
     target: root.notificationService
     ignoreUnknownSignals: true
-    function onLiveEntriesChanged() {
-      if (root.leads && root.hasNativeNotifications) root.checkUnread()
-    }
-    function onHistoryEntriesChanged() {
-      if (root.leads && root.hasNativeNotifications) root.checkUnread()
-    }
+    function onLiveEntriesChanged() { root.scheduleNativeUnreadCheck() }
+    function onHistoryEntriesChanged() { root.scheduleNativeUnreadCheck() }
   }
 
   FileView {

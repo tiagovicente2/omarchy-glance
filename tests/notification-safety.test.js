@@ -714,7 +714,7 @@ test("NotificationHistory.replaceHistory skips identical payloads", () => {
   assert.match(fn, /payloadText === root\.lastHistoryPayload && historyModel\.count > 0\) return/)
   // Local edits reset the cache so the next load always applies.
   assert.match(qml.slice(qml.indexOf("function dismissAll("), qml.indexOf("function isFocusableApp(")), /lastHistoryPayload = ""/)
-  assert.match(qml.slice(qml.indexOf("function dismissHistoryEntry("), qml.indexOf("function senderActionsFor(")), /lastHistoryPayload = ""/)
+  assert.match(qml.slice(qml.indexOf("function dismissHistoryKey("), qml.indexOf("function senderActionsFor(")), /lastHistoryPayload = ""/)
 })
 
 test("native service capability detection distinguishes full Service.qml, DND proxy, and null", () => {
@@ -890,16 +890,30 @@ test("NotificationHistory.qml fileVerifierScript verifies regular files over std
     "Process {"
   )
 
+  // Regression: applyVerifiedFiles must never trim verified paths (a trailing-space
+  // regular file "/tmp/pic.png " must not trust an unchecked FIFO "/tmp/pic.png").
+  const applyStart = qml.indexOf("function applyVerifiedFiles(")
+  const applyEnd = qml.indexOf("readonly property string fileVerifierScript:", applyStart)
+  const applyFn = qml.slice(applyStart, applyEnd)
+  assert.match(applyFn, /Safety\.localImagePath\(lines\[i\]\)/)
+  assert.equal(applyFn.includes("lines[i].trim()"), false)
+
   withTempDir((tmp) => {
     const realPng = path.join(tmp, "shot.png")
+    const spacedRealPng = path.join(tmp, "tricky.png ")
+    const trimmedFifoPng = path.join(tmp, "tricky.png")
     const fifoPng = path.join(tmp, "hang.png")
     const devLink = path.join(tmp, "zero.png")
     fs.writeFileSync(realPng, "PNG")
+    fs.writeFileSync(spacedRealPng, "PNG")
+    execFileSync("mkfifo", [trimmedFifoPng])
     execFileSync("mkfifo", [fifoPng])
     fs.symlinkSync("/dev/zero", devLink)
 
     const input = [
       realPng,
+      spacedRealPng,
+      trimmedFifoPng,
       fifoPng,
       devLink,
       "/proc/self/environ",
@@ -907,12 +921,86 @@ test("NotificationHistory.qml fileVerifierScript verifies regular files over std
       "--end--"
     ].join("\n") + "\n"
 
-    const out = execFileSync("bash", ["-c", verifierScript], {
+    const rawOut = execFileSync("bash", ["-c", verifierScript], {
       input,
       encoding: "utf8"
-    }).trim()
-    assert.deepEqual(out ? out.split("\n") : [], [realPng])
+    })
+    const lines = rawOut.split("\n").filter((l) => l.length > 0)
+    assert.deepEqual(lines, [realPng, spacedRealPng])
+    const verifiedMap = {}
+    for (const line of lines) {
+      const p = Safety.localImagePath(line)
+      if (p) verifiedMap[p] = true
+    }
+    assert.equal(verifiedMap[spacedRealPng], true)
+    assert.equal(verifiedMap[trimmedFifoPng], undefined)
   })
+})
+
+test("countUnreadEntries and collectNotificationEntries bound scan cost and skip unused fields", () => {
+  // countUnreadEntries must NEVER touch body, execArgv, or execActions
+  const makePoisonedEntry = (key, ts) => {
+    const entry = { key, ts }
+    for (const field of ["body", "summary", "execArgv", "execActions", "image", "preview"]) {
+      Object.defineProperty(entry, field, {
+        enumerable: true,
+        get() {
+          throw new Error(`unexpected read of ${field} on ${key}`)
+        }
+      })
+    }
+    return entry
+  }
+
+  const poisonedLive = [makePoisonedEntry("p1", 5000), makePoisonedEntry("p2", 6000)]
+  const poisonedHist = [makePoisonedEntry("p3", 4000)]
+  assert.equal(Safety.countUnreadEntries(poisonedLive, poisonedHist, 4500000, null), 2)
+
+  // Entry scan is strictly capped at MAX_SCAN_ENTRIES per list
+  const flood = Array.from({ length: Safety.MAX_SCAN_ENTRIES + 500 }, (_, i) => ({
+    key: `flood_${i}`,
+    ts: 10000 - i
+  }))
+  assert.equal(Safety.countUnreadEntries([], flood, 0, null), Safety.MAX_SCAN_ENTRIES)
+
+  // collectNotificationEntries only normalizes fields for the kept top-N entries
+  const mixed = [
+    { key: "top1", ts: 99999, summary: "Keep", body: "Kept" },
+    makePoisonedEntry("below_cutoff", 1000)
+  ]
+  const kept = Safety.collectNotificationEntries([], mixed, null, 1)
+  assert.equal(kept.length, 1)
+  assert.equal(kept[0].key, "top1")
+
+  // parseExecArgv / parseExecActions reject oversized arrays without serializing them
+  const hugeArray = new Array(10000)
+  hugeArray[0] = "cmd"
+  assert.equal(Safety.parseExecArgv(hugeArray), null)
+  assert.equal(Safety.parseExecActions(hugeArray), null)
+})
+
+test("NotificationHistory.qml dismisses by key before native calls to avoid stale-index deletion", () => {
+  const qml = fs.readFileSync(HISTORY_QML_PATH, "utf8")
+  const keyFnStart = qml.indexOf("function dismissHistoryKey(")
+  const keyFnEnd = qml.indexOf("function dismissHistoryEntry(", keyFnStart)
+  const keyFn = qml.slice(keyFnStart, keyFnEnd)
+
+  // Local removal via indexOfKey must happen BEFORE notificationService.closeToast
+  assert.ok(keyFn.indexOf("indexOfKey(key)") > 0)
+  assert.ok(keyFn.indexOf("historyModel.remove(at)") < keyFn.indexOf("notificationService.closeToast"))
+
+  // Action handlers and openNotification must dismiss by key, never by stale index
+  const invokeFn = qml.slice(qml.indexOf("function invokeNotificationAction("), qml.indexOf("function runNotificationExecAction("))
+  assert.match(invokeFn, /dismissHistoryKey\(/)
+  assert.equal(invokeFn.includes("dismissHistoryEntry("), false)
+
+  const execFn = qml.slice(qml.indexOf("function runNotificationExecAction("), qml.indexOf("function focusNativeWindow("))
+  assert.match(execFn, /dismissHistoryKey\(/)
+  assert.equal(execFn.includes("dismissHistoryEntry("), false)
+
+  const openFn = qml.slice(qml.indexOf("function openNotification("), qml.indexOf("function launchApp("))
+  assert.match(openFn, /dismissHistoryKey\(/)
+  assert.equal(openFn.includes("dismissHistoryEntry("), false)
 })
 
 test("NotificationHistory.qml and BarWidget.qml wire native omarchy.notifications with clean fallback", () => {
@@ -937,9 +1025,10 @@ test("NotificationHistory.qml and BarWidget.qml wire native omarchy.notification
   assert.match(historyQml, /notificationService\.focusWindow\(/)
   assert.match(historyQml, /notificationService\.cornerRadius !== undefined/)
 
-  // Reactive native unread tracking in BarWidget.qml with fallback gating
+  // Reactive native unread tracking in BarWidget.qml with fallback gating & burst debounce
   assert.match(barQml, /readonly property bool hasNativeNotifications:\s*Safety\.hasNativeEntryStore\(notificationService\)/)
   assert.match(barQml, /Safety\.countUnreadEntries\(/)
+  assert.match(barQml, /id:\s*nativeUnreadDebounce/)
   assert.match(barQml, /running:\s*root\.leads && root\.watchArmed && !root\.hasNativeNotifications/)
   assert.match(barQml, /running:\s*root\.leads && !watchProc\.running && !root\.hasNativeNotifications/)
 

@@ -36,6 +36,8 @@
 
   "notifications.title": "Notificações recentes",
   "notifications.dismissAll": "Dispensar todas",
+  "notifications.dndEnable": "Silenciar notificações",
+  "notifications.dndDisable": "Permitir notificações",
   "notifications.empty": "Nenhuma notificação recente",
   "notifications.system": "Sistema",
   "notifications.earlier": "Anteriores",

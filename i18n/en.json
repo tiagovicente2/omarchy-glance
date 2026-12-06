@@ -38,6 +38,8 @@
 
   "notifications.title": "Recent notifications",
   "notifications.dismissAll": "Dismiss all",
+  "notifications.dndEnable": "Silence notifications",
+  "notifications.dndDisable": "Allow notifications",
   "notifications.empty": "No recent notifications",
   "notifications.system": "System",
   "notifications.earlier": "Earlier",

@@ -1492,7 +1492,7 @@ Item {
         readonly property bool hasPreview: previewSource !== "" && previewImg.status === Image.Ready
 
         width: notificationList.width - notificationList.lane
-        implicitHeight: cardContent.implicitHeight + Style.space(16)
+        implicitHeight: cardContent.implicitHeight + Style.space(20)
         radius: root.cardRadius
 
         HoverHandler { id: cardHover }

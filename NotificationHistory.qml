@@ -16,11 +16,11 @@ Item {
 
   property var bar: null
   property var notificationService: null
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
   readonly property color dimForeground: Qt.darker(foreground, 1.4)
-  readonly property color borderColor: Style.normalBorderFor(foreground, Color.accent)
-  readonly property color hoverColor: Style.hoverFillFor(foreground, Color.accent)
+  readonly property color borderColor: Style.normalBorderFor(foreground, Commons.Color.accent)
+  readonly property color hoverColor: Style.hoverFillFor(foreground, Commons.Color.accent)
   readonly property int cardRadius: notificationService && notificationService.cornerRadius !== undefined
     ? Number(notificationService.cornerRadius)
     : Style.cornerRadius
@@ -1343,10 +1343,10 @@ Item {
         Layout.preferredHeight: Math.max(Style.space(26), dismissLabel.implicitHeight + Style.space(8))
         radius: Math.min(Style.space(6), root.cardRadius)
         color: root.doNotDisturb
-          ? Style.selectedFillFor(root.foreground, Color.accent)
+          ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
           : (dndMouse.containsMouse ? root.hoverColor : "transparent")
         borderSpec: Border.flat(root.doNotDisturb
-          ? Style.selectedBorderFor(root.foreground, Color.accent)
+          ? Style.selectedBorderFor(root.foreground, Commons.Color.accent)
           : root.borderColor, Style.normalBorderWidth)
 
         Text {
@@ -1355,7 +1355,7 @@ Item {
           anchors.centerIn: parent
           text: root.doNotDisturb ? "󰂛" : "󰂚"
           color: root.doNotDisturb
-            ? Style.selectedStateColor(root.foreground, Color.accent)
+            ? Style.selectedStateColor(root.foreground, Commons.Color.accent)
             : root.foreground
           opacity: root.doNotDisturb || dndMouse.containsMouse ? 1.0 : 0.75
           font.family: root.fontFamily
@@ -1499,10 +1499,10 @@ Item {
         readonly property bool hovered: cardHover.hovered
 
         color: card.selected
-          ? Style.selectedFillFor(root.foreground, Color.accent)
+          ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
           : (cardHover.hovered ? root.hoverColor : "transparent")
         borderSpec: Border.flat(card.selected
-          ? Style.selectedBorderFor(root.foreground, Color.accent)
+          ? Style.selectedBorderFor(root.foreground, Commons.Color.accent)
           : root.borderColor, Style.normalBorderWidth)
 
         // Urgent alert: accent bar on the leading edge
@@ -1514,7 +1514,7 @@ Item {
           anchors.margins: Style.space(6)
           width: Style.space(3)
           radius: width / 2
-          color: Color.urgent
+          color: Commons.Color.urgent
         }
 
         // Unread indicator: accent dot on the leading edge
@@ -1526,7 +1526,7 @@ Item {
           width: Style.space(5)
           height: width
           radius: width / 2
-          color: Color.accent
+          color: Commons.Color.accent
         }
 
         MouseArea {
@@ -1761,10 +1761,10 @@ Item {
                   height: Math.max(Style.space(22), actionLabel.implicitHeight + Style.space(6))
                   radius: Math.min(Style.space(5), root.cardRadius)
                   color: actionMouse.containsMouse
-                    ? Style.selectedFillFor(root.foreground, Color.accent)
+                    ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
                     : "transparent"
                   borderSpec: Border.flat(actionMouse.containsMouse
-                    ? Style.selectedBorderFor(root.foreground, Color.accent)
+                    ? Style.selectedBorderFor(root.foreground, Commons.Color.accent)
                     : root.borderColor, Style.normalBorderWidth)
 
                   Text {
@@ -1781,7 +1781,7 @@ Item {
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     color: actionMouse.containsMouse
-                      ? Style.selectedStateColor(root.foreground, Color.accent)
+                      ? Style.selectedStateColor(root.foreground, Commons.Color.accent)
                       : root.foreground
                   }
 

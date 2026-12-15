@@ -244,12 +244,11 @@ BarWidget {
 
   property int unreadCount: 0
 
-  readonly property var notificationService: {
-    if (!root.bar || !root.bar.shell || typeof root.bar.shell.firstPartyServiceFor !== "function")
-      return null
-    var _services = root.bar.shell.services
-    return root.bar.shell.firstPartyServiceFor("omarchy.notifications")
-  }
+  // Omarchy 4.5 / 4.6+ restricts third-party plugins to their own service via
+  // PluginShellApi, so Glance never looks up omarchy.notifications from the
+  // shell. Kept as an optional property (null in production) for standalone
+  // harnesses/tests while production tracks unread state via disk + watcher.
+  property var notificationService: null
   readonly property bool hasNativeNotifications: Safety.hasNativeEntryStore(notificationService)
 
   readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || ((Quickshell.env("HOME") || "") + "/.local/state")
@@ -475,7 +474,7 @@ BarWidget {
     width: Style.space(6)
     height: width
     radius: width / 2
-    color: Color.accent
+    color: Commons.Color.accent
     z: 2
 
     Behavior on opacity {

@@ -1041,3 +1041,32 @@ test("NotificationHistory.qml and BarWidget.qml wire native omarchy.notification
   assert.equal(typeof ptBr["notifications.dndDisable"], "string")
   assert.deepEqual(Object.keys(ptBr).sort(), Object.keys(en).sort())
 })
+
+test("Omarchy 4.5 / 4.6+ (Qt 6.12) compatibility: qualified Commons.Color, no restricted service lookups, pinned cargo git install", () => {
+  const qmlFiles = fs.readdirSync(REPO_ROOT).filter((f) => f.endsWith(".qml"))
+  assert.ok(qmlFiles.length > 0)
+
+  for (const file of qmlFiles) {
+    const src = fs.readFileSync(path.join(REPO_ROOT, file), "utf8")
+    // Strip single-line comments before scanning code tokens
+    const code = src.replace(/\/\/[^\n]*/g, "")
+
+    // Every Color.<prop> reference must be qualified as Commons.Color.<prop>
+    const bareColors = code.match(/(?<!Commons\.)\bColor\./g) || []
+    assert.deepEqual(bareColors, [], `unqualified Color.* reference in ${file}`)
+
+    // Third-party bar-widget plugins must not look up omarchy.* services
+    assert.equal(
+      /(?:firstPartyServiceFor|serviceFor)\s*\(\s*["']omarchy\./.test(code),
+      false,
+      `restricted service lookup in ${file}`
+    )
+  }
+
+  const readme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8")
+  const cargoGitLines = readme.split("\n").filter((line) => /cargo\s+install\s+--git\b/.test(line))
+  assert.ok(cargoGitLines.length > 0)
+  for (const line of cargoGitLines) {
+    assert.match(line, /--rev\s+[0-9a-f]{40}\b/, "cargo install --git must pin a 40-char --rev SHA on the same line")
+  }
+})

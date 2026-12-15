@@ -58,9 +58,7 @@ Everything except caldir ships with Omarchy. Install caldir from source,
 pinned to the reviewed release:
 
 ```bash
-cargo install --git https://github.com/t4t5/caldir.git \
-  --rev d19547fe02a3635a7281828e32556363cd2fdd8c \
-  caldir-cli caldir-provider-google --root "$HOME/.local" --force
+cargo install --git https://github.com/t4t5/caldir.git --rev d19547fe02a3635a7281828e32556363cd2fdd8c caldir-cli caldir-provider-google --root "$HOME/.local" --force
 ```
 
 Swap `caldir-provider-google` for `caldir-provider-icloud`,

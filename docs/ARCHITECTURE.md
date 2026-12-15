@@ -82,14 +82,15 @@ or change any `.ics` file.
 
 ## Notifications
 
-Glance integrates with Omarchy's built-in `omarchy.notifications` service
-(`Service.qml`) when available and falls back cleanly to the notification state
-files on disk when `notificationService` is `null` or a narrow proxy (such as
-standalone runs, tests, or scoped plugin facades). It does not replace the
-notification daemon or mutate its internal history arrays. Notification fields
-come from any local app, so Glance treats them as untrusted; the checks live in
-`NotificationSafety.js`, which follows the rules of Omarchy's own
-`notifications/Security.js`.
+Omarchy 4.5 / 4.6+ scopes third-party bar-widget plugins to their own service
+via `PluginShellApi`, so Glance never looks up `omarchy.notifications` from
+the shell. In production it reads Omarchy's notification state files on disk
+and uses the public `omarchy-shell notifications` IPC (while keeping an
+optional `notificationService` property that standalone harnesses or tests can
+inject). It does not replace the notification daemon or mutate its internal
+history arrays. Notification fields come from any local app, so Glance treats
+them as untrusted; the checks live in `NotificationSafety.js`, which follows
+the rules of Omarchy's own `notifications/Security.js`.
 
 - **History**: when `notificationService` exposes `liveEntries` and
   `historyEntries` / `currentHistory()`, Glance binds reactively to those
